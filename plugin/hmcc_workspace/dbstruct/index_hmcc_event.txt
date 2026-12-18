@@ -1,0 +1,5 @@
+hmcc_event,0,PRIMARY,1,id,A,0,,,,BTREE,
+hmcc_event,0,uq_event_date_slug,1,event_date,A,0,,,YES,BTREE,
+hmcc_event,0,uq_event_date_slug,2,event_slug,A,0,,,YES,BTREE,
+hmcc_event,0,uq_event_date_name,1,event_date,A,0,,,YES,BTREE,
+hmcc_event,0,uq_event_date_name,2,display_name,A,0,,,YES,BTREE,

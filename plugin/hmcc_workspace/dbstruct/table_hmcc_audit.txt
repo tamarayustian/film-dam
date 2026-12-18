@@ -1,0 +1,8 @@
+id,int unsigned,NO,PRI,,auto_increment
+actor_user_id,int(11),YES,,,
+action,varchar(80),NO,,,
+object_type,varchar(80),NO,,,
+object_id,int unsigned,NO,,,
+event_id,int unsigned,YES,,,
+details_json,json,YES,,,
+created_at,datetime,YES,,,

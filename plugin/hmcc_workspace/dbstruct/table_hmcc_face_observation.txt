@@ -1,0 +1,10 @@
+id,int unsigned,NO,PRI,,auto_increment
+resource_id,int unsigned,NO,,,
+source,enum('resource_face'§'video_frame'),NO,,,
+source_ref,int(11),YES,,,
+frame_time_seconds,decimal(8§3),YES,,,
+bbox_json,json,YES,,,
+det_score,decimal(5§4),YES,,,
+embedding_blob,mediumblob,NO,,,
+model,varchar(64),YES,,,
+created_at,datetime,YES,,,

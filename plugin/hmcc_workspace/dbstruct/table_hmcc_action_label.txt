@@ -1,0 +1,2 @@
+label,varchar(80),NO,PRI,,,
+node_ref,int(11),YES,,,

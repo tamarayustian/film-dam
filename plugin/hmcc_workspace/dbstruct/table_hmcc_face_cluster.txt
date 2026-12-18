@@ -1,0 +1,10 @@
+id,int unsigned,NO,PRI,,auto_increment
+run_id,int unsigned,YES,,,
+status,enum('candidate'§'confirmed'§'ignored'),NO,,'candidate',
+suggested_person_id,int(11),YES,,,
+person_id,int(11),YES,,,
+created_by,int(11),YES,,,
+confirmed_by,int(11),YES,,,
+confirmed_at,datetime,YES,,,
+created_at,datetime,YES,,,
+updated_at,datetime,YES,,,

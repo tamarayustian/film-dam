@@ -1,0 +1,3 @@
+group_id,int unsigned,NO,PRI,,,
+item_id,int unsigned,NO,PRI,,,
+similarity_score,decimal(5§4),YES,,,

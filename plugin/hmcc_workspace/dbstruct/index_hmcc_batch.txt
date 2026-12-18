@@ -1,0 +1,4 @@
+hmcc_batch,0,PRIMARY,1,id,A,0,,,,BTREE,
+hmcc_batch,1,idx_event_id,1,event_id,A,0,,,YES,BTREE,
+hmcc_batch,0,uq_event_card,1,event_id,A,0,,,YES,BTREE,
+hmcc_batch,0,uq_event_card,2,card_label,A,0,,,YES,BTREE,

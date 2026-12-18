@@ -1,0 +1,3 @@
+hmcc_duplicate_group,0,PRIMARY,1,id,A,0,,,,BTREE,
+hmcc_duplicate_group,1,idx_event_id,1,event_id,A,0,,,YES,BTREE,
+hmcc_duplicate_group,1,idx_run_id,1,run_id,A,0,,,YES,BTREE,

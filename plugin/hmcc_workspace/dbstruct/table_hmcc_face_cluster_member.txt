@@ -1,0 +1,5 @@
+cluster_id,int unsigned,NO,PRI,,,
+observation_id,int unsigned,NO,PRI,,,
+resource_id,int unsigned,NO,,,
+similarity_score,decimal(5§4),YES,,,
+is_reference,tinyint(1),NO,,0,
