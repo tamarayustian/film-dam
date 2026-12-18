@@ -34,8 +34,20 @@ All plugin tables are prefixed `hmcc_` and are created via ResourceSpace's
 the one-stop DAM design doc (§5.1–5.7). Seed data (the ten action labels)
 lives in `plugin/hmcc_workspace/dbstruct/data_hmcc_action_label.txt`.
 
-> **Note:** ResourceSpace's `dbstruct` mechanism creates primary keys from
-> the `table_*.txt` files and secondary indexes from `index_*.txt` files, but
-> it does not enforce `UNIQUE` constraints (it only issues plain
-> `CREATE INDEX`). Unique constraints are therefore represented as indexes
-> here and are additionally enforced at the application layer.
+ResourceSpace's `CheckDBStruct` creates tables and plain secondary indexes,
+but it does not emit `UNIQUE` or `NOT NULL` clauses. The spec §5 unique keys
+and required-column constraints are therefore applied by
+`plugin/hmcc_workspace/include/Schema.php` (`hmcc_apply_schema_constraints()`),
+which runs after `CheckDBStruct` from both `scripts/dev_sync.sh` and the test
+runner. It is idempotent (it inspects `information_schema` before altering) and
+safe for fresh and existing installs. The unique keys are:
+
+- `hmcc_event (event_date, event_slug)`, `(event_date, display_name)`
+- `hmcc_batch (event_id, card_label)`
+- `hmcc_item (resource_id)`, `(event_id, final_sequence)`
+- `hmcc_action_suggestion (resource_id, label, provider, model, prompt_version)`
+- `hmcc_person (node_ref)`
+- `hmcc_face_observation (source, source_ref)` — NULL `source_ref` (video frames) may repeat, per MySQL unique-key NULL semantics
+- `hmcc_face_cluster_member (observation_id)`
+- `hmcc_job (dedupe_key)`
+

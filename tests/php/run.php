@@ -19,10 +19,24 @@ require '/var/www/resourcespace/include/boot.php';
 // valid actor/context.
 setup_user(get_user(1));
 
-// Activate the plugin (idempotent) and install its schema + seed rows
-// (idempotent). Explicit path so we don't depend on the boot-time plugin list.
-activate_plugin('hmcc_workspace');
-CheckDBStruct('/var/www/resourcespace/plugins/hmcc_workspace/dbstruct', false);
+// Surface SQL errors as catchable exceptions (ResourceSpace's errorhandler
+// otherwise prints and exits 0, masking setup failures).
+$GLOBALS['use_error_exception'] = true;
+
+try {
+    // Activate the plugin (idempotent) and install its schema + seed rows
+    // (idempotent). Explicit path so we don't depend on the boot-time plugin
+    // list.
+    activate_plugin('hmcc_workspace');
+    CheckDBStruct('/var/www/resourcespace/plugins/hmcc_workspace/dbstruct', false);
+
+    // Apply UNIQUE + NOT NULL constraints that CheckDBStruct cannot express.
+    require_once '/var/www/resourcespace/plugins/hmcc_workspace/include/Schema.php';
+    hmcc_apply_schema_constraints();
+} catch (Throwable $e) {
+    fwrite(STDERR, "FAIL setup: " . $e->getMessage() . "\n");
+    exit(1);
+}
 
 // ---- tiny assertion harness -----------------------------------------------
 $GLOBALS['__hmcc_failures'] = array();

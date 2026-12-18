@@ -26,8 +26,13 @@ $suppress_headers = true;
 require '/var/www/resourcespace/include/boot.php';
 setup_user(get_user(1));
 
+// Surface SQL errors as exceptions so a failed install exits non-zero.
+$GLOBALS['use_error_exception'] = true;
+
 activate_plugin('hmcc_workspace');
 CheckDBStruct('/var/www/resourcespace/plugins/hmcc_workspace/dbstruct', true);
+require_once '/var/www/resourcespace/plugins/hmcc_workspace/include/Schema.php';
+hmcc_apply_schema_constraints();
 
 $tables = array(
     'hmcc_event', 'hmcc_batch', 'hmcc_item',
