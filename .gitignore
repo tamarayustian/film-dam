@@ -9,3 +9,8 @@
 # Local scratch (never commit)
 *.log
 /tmp/
+
+# Vite emits a copy of the dev index.html into the plugin gfx dir on build; it
+# is not served (pages/index.php renders its own shell). The hashed assets and
+# .vite/manifest.json are committed so dev_sync.sh deploys a working frontend.
+/plugin/hmcc_workspace/gfx/frontend/index.html

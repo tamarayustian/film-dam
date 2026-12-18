@@ -1,0 +1,7 @@
+/* HMCC Workspace — brand variables only. Layout is owned by the SPA shell. */
+:root {
+    --hmcc-brand-primary: #00558c;
+    --hmcc-brand-accent: #f2a900;
+    --hmcc-brand-surface: #ffffff;
+    --hmcc-brand-ink: #1a1a1a;
+}

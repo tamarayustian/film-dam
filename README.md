@@ -8,8 +8,11 @@ tested against the local ResourceSpace 11 demo running in the outer
 ## Layout
 
 ```text
-plugin/hmcc_workspace/   ResourceSpace plugin (yaml, config, dbstruct, hooks)
-tests/php/               PHP schema/bootstrap tests and their runner
+plugin/hmcc_workspace/   ResourceSpace plugin (yaml, config, dbstruct, hooks,
+                         pages/api.php + pages/index.php, include/Api.php +
+                         include/Auth.php, gfx/frontend/ built SPA assets)
+frontend/                React/Vite/TypeScript SPA source (built on the host)
+tests/php/               PHP tests (schema/bootstrap + API/auth) and runner
 scripts/                 dev sync + test helpers
 ```
 
@@ -26,6 +29,33 @@ The demo runs in the `resourcespace11` container (docroot
   `PASS <test>` / `FAIL <test>: <message>` and exiting non-zero on failure.
 
 Both are idempotent and safe to re-run.
+
+## Frontend (SPA shell)
+
+The `frontend/` directory is a React 19 + Vite + TypeScript single-page app
+that renders inside the plugin's `pages/index.php` shell (no ResourceSpace
+legacy header/footer). It is built **on the host** — the ResourceSpace
+container has no Node/npm — and the output is committed to
+`plugin/hmcc_workspace/gfx/frontend/` so `dev_sync.sh` deploys a working
+shell without a build step.
+
+```bash
+cd frontend
+npm install          # once
+npm test -- --run    # Vitest (App + apiCall unit tests)
+npm run build        # emits hashed assets + .vite/manifest.json into
+                     # ../plugin/hmcc_workspace/gfx/frontend/
+```
+
+`pages/index.php` reads `.vite/manifest.json` to resolve the content-hashed
+asset filenames and serves them with `?css_reload_key=` cache-busting. The
+Vite-emitted `gfx/frontend/index.html` is ignored (not served); the hashed
+`assets/*` and the manifest are committed. After changing frontend source,
+run `npm run build` and commit the updated `gfx/frontend/`.
+
+The SPA authenticates via the ResourceSpace session cookie and sends the CSRF
+token returned in `window.HMCC_BOOTSTRAP` as the `X-HMCC-CSRF` header on API
+calls to `pages/api.php`.
 
 ## Schema
 
