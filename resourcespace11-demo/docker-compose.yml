@@ -1,0 +1,98 @@
+services:
+  db:
+    image: mariadb:10.11
+    container_name: resourcespace11-db
+    restart: always
+    environment:
+      MYSQL_ROOT_PASSWORD: password123
+      MYSQL_DATABASE: resourcespace
+      MYSQL_USER: resourcespace
+      MYSQL_PASSWORD: admin123
+    volumes:
+      - db_data:/var/lib/mysql
+    networks:
+      - rs-network
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  resourcespace:
+    # ResourceSpace 11.0 (Apache/PHP 8.5, docroot /var/www/resourcespace). Multi-arch, so
+    # native on Apple Silicon - no amd64 emulation. This image declares NO VOLUME
+    # paths, so there is no anonymous-volume leak.
+    image: davidloe/resourcespace:11.0
+    container_name: resourcespace11
+    restart: always
+    ports:
+      - "8082:80"
+    volumes:
+      - rs_filestore:/var/www/resourcespace/filestore
+      # Source material for bulk imports (see README "Importing a folder").
+      # /import is not an image VOLUME path, so it creates no anonymous volume.
+      - ../data:/import:ro
+      # config.php lives on the host so it survives `docker compose down` and can
+      # be edited without exec'ing into the container.
+      - ./config.php:/var/www/resourcespace/include/config.php
+      # Plugin config loads AFTER include/config.php (plugin_functions.php
+      # include_plugin_config), so clip settings must be overridden here, not
+      # in config.php. $clip_service_url must use the compose service name.
+      - ./docker/clip_config.php:/var/www/resourcespace/plugins/clip/config/config.php
+      # Same reason as clip: point $faces_service_endpoint at the compose
+      # service name instead of localhost.
+      - ./docker/faces_config.php:/var/www/resourcespace/plugins/faces/config/config.php
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - rs-network
+
+  # Local CLIP embedding service (no cloud calls). Serves the clip plugin at
+  # http://clip:8000. The stock image hardcodes MySQL host "localhost", which is
+  # wrong inside a container, so we mount a patched clip_service.py that reads
+  # RS_DB_HOST.
+  clip:
+    image: davidloe/resourcespace-clip:11.0
+    container_name: resourcespace11-clip
+    restart: always
+    environment:
+      RS_DB_HOST: db
+    command: ["--dbuser", "resourcespace", "--dbpass", "admin123"]
+    volumes:
+      - ./docker/clip_service.py:/usr/src/app/scripts/clip_service.py:ro
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - rs-network
+
+  # Local InsightFace service for the faces plugin: http://faces:8001.
+  # No published sidecar image exists, so this one is built from
+  # docker/faces/Dockerfile (insightface ships no aarch64 wheel -> source build).
+  # We mount a patched faces_service.py: the stock file binds uvicorn to
+  # 127.0.0.1 (unreachable from other containers) and passes the app as a
+  # string, which fails the module import when cwd is not the script dir.
+  faces:
+    build:
+      context: ./docker/faces
+    image: rs-faces:10.6
+    container_name: resourcespace11-faces
+    restart: always
+    command: ["--db-host", "db", "--db-user", "resourcespace", "--db-pass", "admin123"]
+    volumes:
+      - ./docker/faces_service.py:/usr/src/app/scripts/faces_service.py:ro
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - rs-network
+
+networks:
+  rs-network:
+    driver: bridge
+
+volumes:
+  db_data:
+  rs_filestore:

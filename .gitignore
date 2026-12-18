@@ -1,0 +1,8 @@
+# Local or OS clutter
+.DS_Store
+**/.DS_Store
+*.log
+
+# Local-only docs and sample media (never upload)
+/data/
+/docs/
