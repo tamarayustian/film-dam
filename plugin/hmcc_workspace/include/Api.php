@@ -22,6 +22,7 @@ require_once __DIR__ . '/Review/Finalizer.php';
 require_once __DIR__ . '/People/PeopleService.php';
 require_once __DIR__ . '/Actions/ActionRun.php';
 require_once __DIR__ . '/Actions/ActionService.php';
+require_once __DIR__ . '/Jobs.php';
 
 class ApiException extends \RuntimeException
 {
@@ -170,6 +171,8 @@ class Api
         self::register('actions.asset', array(self::class, 'actionsAsset'));
         self::register('actions.decide', array(self::class, 'actionsDecide'), true);
         self::register('actions.backfill', array(self::class, 'actionsBackfill'), true);
+        self::register('jobs.list', array(self::class, 'jobsList'));
+        self::register('jobs.retry', array(self::class, 'jobsRetry'), true);
     }
 
     /**
@@ -750,6 +753,56 @@ class Api
             }
         }
         return \Hmcc\Actions\ActionRun::backfill(self::currentUserId(), $scope);
+    }
+
+    /**
+     * `jobs.list` read: paginated background job queue for hmcc_job_admin.
+     * Service enforces auth/capability and input validation.
+     */
+    private static function jobsList(array $input): array
+    {
+        self::requireAuthenticated();
+        $payload = self::reviewPayload($input);
+        $page = self::parseJobPagination($payload['page'] ?? null, 1, 'invalid_page');
+        $perPage = self::parseJobPagination(
+            $payload['per_page'] ?? null,
+            \Hmcc\Jobs::DEFAULT_PER_PAGE,
+            'invalid_per_page'
+        );
+        $status = null;
+        if (array_key_exists('status', $payload) && $payload['status'] !== null) {
+            if (!is_scalar($payload['status']) || is_bool($payload['status'])) {
+                self::error('invalid_status', 'status must be a string', 400);
+            }
+            $status = (string) $payload['status'];
+        }
+        return \Hmcc\Jobs::list($page, $perPage, $status, self::currentUserId());
+    }
+
+    /**
+     * `jobs.retry` mutation: requeue one failed/cancelled job (CSRF-gated by
+     * Api::handle; capability/actor enforced by Jobs::retry).
+     */
+    private static function jobsRetry(array $input): array
+    {
+        self::requireAuthenticated();
+        $payload = self::reviewPayload($input);
+        $jobId = self::requirePositiveInt($payload, 'job_id');
+        return \Hmcc\Jobs::retry($jobId, self::currentUserId());
+    }
+
+    private static function parseJobPagination($value, int $default, string $code): int
+    {
+        if ($value === null || $value === '') {
+            return $default;
+        }
+        if (is_int($value)) {
+            return $value;
+        }
+        if (is_string($value) && preg_match('/^[0-9]+$/', trim($value))) {
+            return (int) trim($value);
+        }
+        self::error($code, str_replace('_', ' ', $code) . ' must be a positive integer', 400);
     }
 
     private static function currentUserId(): int

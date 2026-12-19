@@ -362,3 +362,38 @@ export interface ActionPendingFilters {
   min_confidence?: number;
   max_confidence?: number;
 }
+
+export type JobStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled';
+
+export interface JobSummary {
+  id: number;
+  type: string;
+  status: JobStatus | string;
+  dedupe_key: string | null;
+  payload_json?: string | null;
+  payload?: unknown;
+  priority: number;
+  attempts: number;
+  max_attempts: number;
+  available_at: string | null;
+  locked_at: string | null;
+  locked_by: string | null;
+  last_error: string | null;
+  result_json?: string | null;
+  result?: unknown;
+  created_at: string | null;
+  updated_at: string | null;
+  finished_at: string | null;
+  audit_id?: number;
+}
+
+export type JobCounts = Record<JobStatus, number>;
+
+export interface JobsListResult {
+  items: JobSummary[];
+  total: number;
+  page: number;
+  per_page: number;
+  total_pages?: number;
+  counts: JobCounts;
+}

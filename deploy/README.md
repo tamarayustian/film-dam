@@ -1,24 +1,180 @@
 # HMCC Workspace deployment notes
 
-Task 9 adds the scheduled quarantine-purge entry point. Task 14 expands these
-notes into the full production deployment runbook.
+This directory contains the production deployment assets for the HMCC FILM
+ResourceSpace 11 one-stop DAM:
+
+- `docker-compose.worker.yml` — production `hmcc-worker` overlay plus an
+  optional local Ollama service profile.
+- `.env.example` — complete environment template (no real secrets).
+- `config.snippet.php` — config-only top-nav entry linking to the modern
+  workspace (`/plugins/hmcc_workspace/pages/index.php`, title
+  `FILM Workspace`).
+
+The comprehensive operational procedures (installation, upgrade, backups,
+restore drills, monitoring, secrets rotation, incident recovery, rollback and
+troubleshooting) live in [`../docs/operations-runbook.md`](../docs/operations-runbook.md).
+
+## Locked production architecture (2026-12-19)
+
+- **App/DB/sidecars:** DigitalOcean Droplet, Singapore, 8 vCPU / 32 GB, Docker
+  Compose running ResourceSpace 11.x, MariaDB, `clip`, `faces`, and
+  `hmcc-worker`.
+- **Preview/cache disk:** DigitalOcean Block Storage 1.5 TB attached to the
+  app droplet (previews/renditions/temp; regenerable, not offsite-backed up).
+- **Originals:** Wasabi Hot Cloud Storage, Singapore, S3-compatible, ~12 TB,
+  private bucket.
+- **Offsite backup:** Backblaze B2, ~12 TB originals copy + encrypted nightly
+  MariaDB dumps.
+- **Action AI:** separate DigitalOcean local Ollama CPU worker (4 vCPU /
+  32 GB), private network only. **No external AI provider and no media sent
+  outside church-controlled infrastructure.**
+- **Edge:** Cloudflare Free for DNS/proxy/WAF/TLS (plan a direct or chunked
+  upload path for large RAW/video files because the free proxy request limit
+  is ~100 MB).
+
+All HMCC plugin data is stored in `hmcc_*` tables inside the normal
+ResourceSpace MariaDB database; ResourceSpace core files and official plugins
+are never modified by the plugin.
+
+## Installation and upgrade
+
+1. **Host prerequisites:** Linux host with Docker Engine + Compose v2,
+   `rclone`, `age`/`age-keygen`, `mysqldump` or the MariaDB container client,
+   and a ResourceSpace 11.x deployment (Apache/PHP) with persistent filestore
+   (preview block volume) and Wasabi originals storage configured.
+2. **Plugin files:** copy `plugin/hmcc_workspace` to
+   `/var/www/resourcespace/plugins/hmcc_workspace` and ensure ownership matches
+   the web user (`www-data:www-data`). Built SPA assets in
+   `plugin/hmcc_workspace/gfx/frontend/` are committed; rebuild on the host
+   only when frontend source changes (`cd frontend && npm run build`).
+3. **Activate and install schema:** use the ResourceSpace plugin admin page or
+   `activate_plugin('hmcc_workspace')` as admin, then run
+   `CheckDBStruct('/var/www/resourcespace/plugins/hmcc_workspace/dbstruct', true)`
+   and `hmcc_apply_schema_constraints()` (included by
+   `scripts/dev_sync.sh` for the demo; production can run the equivalent PHP
+   snippet as admin). Verify all 14 `hmcc_*` tables and ten action labels.
+4. **Top-nav link:** append `deploy/config.snippet.php` to the running
+   instance's `include/config.php` (config only; never edit ResourceSpace core
+   files). It adds `$custom_top_nav[0]` titled `FILM Workspace` linking to
+   `/plugins/hmcc_workspace/pages/index.php`.
+5. **Setup admin page:** open the plugin setup page (or `review.setup.run` as
+   lead) to create/link the `Library`, `_Review`, and `_Quarantine`
+   collections under the configured workspace and validate field IDs:
+   - `hmcc_person_field` (default 29; verify in production)
+   - `hmcc_action_field` (new Dynamic Keywords List actions field; seeded
+     taxonomy rows get node refs on first approval)
+   - `hmcc_view_title_field` (default 8), `hmcc_filename_field` (default 51)
+   - `hmcc_quarantine_retention_days` (default 30)
+6. **Groups and permissions:** configure ResourceSpace groups (recommended
+   names in spec §4.1) and the plugin capabilities exposed on the group
+   permissions page (`admin_group_permissions` hook):
+   - FILM Leads / Admins: `hmcc_manage_events`, `hmcc_review`,
+     `hmcc_people_manage`, `hmcc_action_review`, `hmcc_job_admin`.
+   - FILM Reviewers: `hmcc_review` (batch assignment limits scope to their
+     own batches).
+   - Library Viewers and ministry roles: normal ResourceSpace collection/ACL
+     rights only, no plugin capabilities.
+   ResourceSpace admin (`a`) implicitly holds every plugin capability.
+7. **Upgrade:** back up DB/originals first, sync the new plugin directory,
+   re-run `CheckDBStruct()` + `hmcc_apply_schema_constraints()` (idempotent),
+   rebuild the worker image, then restart `hmcc-worker`. ResourceSpace minor
+   upgrades leave plugin tables intact; never delete plugin files/tables.
+8. **Rollback:** disable the plugin and stop the worker; existing library
+   resources and collections remain native ResourceSpace data. Restore a DB
+   dump only if a schema/data defect requires it; see the runbook.
+
+## Worker deployment (`hmcc-worker`)
+
+The worker is an internal Python container that polls `hmcc_job` for
+`analyze_item`, `group_duplicates`, `detect_faces_item`, `cluster_faces`, and
+`suggest_actions`. It writes only `hmcc_*` tables; it never writes
+ResourceSpace fields, nodes, collections, or files. Previews are read from
+the local filestore read-only; originals are read from Wasabi with read-only
+S3 credentials.
+
+```bash
+# On the production host, from the repository deploy directory:
+cp deploy/.env.example deploy/.env
+chmod 600 deploy/.env
+# edit deploy/.env with real DB, filestore, read-only Wasabi, Ollama values
+docker compose -f deploy/docker-compose.worker.yml config   # validates config
+docker compose -f deploy/docker-compose.worker.yml build hmcc-worker
+docker compose -f deploy/docker-compose.worker.yml up -d hmcc-worker
+docker compose -f deploy/docker-compose.worker.yml logs -f hmcc-worker
+```
+
+Key compose properties:
+
+- **No published ports.** `hmcc-worker` exposes no HTTP endpoint and is only
+  attached to the private `rs-internal` (existing ResourceSpace DB/sidecar
+  network) and `ollama-internal` networks.
+- **Read-only inputs.** Filestore is a read-only bind mount (`:ro`); worker
+  root filesystem is read-only with a `/tmp` tmpfs; S3 credentials must be
+  read-only Wasabi keys for the originals bucket.
+- **Limits/logging.** CPU/memory limits, `cap_drop: ALL`, and JSON log
+  rotation are configured in the compose file; tune via `.env`.
+- **Optional local Ollama:** the `ollama` service is behind the
+  `local-ollama` profile; it has no published ports. Start it only for
+  single-host dev/pilot with
+  `docker compose -f deploy/docker-compose.worker.yml --profile local-ollama up -d`.
+  In the locked production architecture Ollama runs on the separate internal
+  4 vCPU / 32 GB CPU droplet; point `HMCC_OLLAMA_URL` at its private address
+  and list that host in `HMCC_OLLAMA_ALLOWED_HOSTS`. Only local/private
+  endpoints are accepted by the worker's privacy gate.
+
+## Local Ollama model configuration
+
+- Pull/load the chosen vision model only on the local Ollama host
+  (`docker exec hmcc-ollama ollama pull <model>` for the optional single-host
+  profile, or on the separate worker host). Set `HMCC_ACTION_MODEL` to that
+  model name in `deploy/.env`.
+- `HMCC_ACTION_PROMPT_VERSION` is a fixed prompt version string (default
+  `v1`). Prompt JSON template/schema lives in the worker
+  (`hmcc_worker/actions.py` / `action_labels.py`); the model must return
+  strict JSON matching the ten fixed labels (`smiling`, `praying`, `laughing`,
+  `communion`, `running`, `preaching`, `baptism`, `worship`, `talking`,
+  `chatting`). Invalid output is discarded; suggestions remain `pending` until
+  a human approves or rejects them.
+- Never configure an external AI URL or API key; `HMCC_OLLAMA_ALLOWED_HOSTS`
+  must contain only local/private hostnames.
+
+## S3 / Wasabi originals setup and validation gate (Task 15)
+
+Task 15 owns the detailed ResourceSpace S3/Wasabi storage integration and its
+validation gate. Before pointing production at the final 12 TB originals
+bucket:
+
+1. Create a private Wasabi Singapore bucket for originals (and a separate
+   limited-access key pair for `hmcc-worker`: read/list/get only on that
+   bucket, no write/delete).
+2. Configure ResourceSpace's validated S3-backed originals path and preview
+   volume; keep previews/renditions on the local block volume.
+3. Validate with the Task 15 gate: upload through ResourceSpace, confirm the
+   object is stored in Wasabi under the expected key/prefix, read it back
+   through the worker read-only S3 path, verify previews are local, and run
+   an explicit delete test only on a disposable object (never production
+   originals). Confirm no credentials can write/delete from the worker key.
+4. Record bucket, region/endpoint, prefixes, key IDs (not secrets), versioning
+   settings and test evidence in the Task 15 report. Do not migrate the full
+   library before this gate passes.
 
 ## Scheduled jobs (cron)
 
-`scripts/hmcc_cron.php` runs inside the ResourceSpace container with the plugin
-installed at `/var/www/resourcespace/plugins/hmcc_workspace`. It uses the
-ResourceSpace admin context (`HMCC_CRON_USER`, default user ref `1`) and runs
-`Hmcc\Review\Quarantine::purgeExpired()`.
+`scripts/hmcc_cron.php` runs inside the ResourceSpace container with the
+plugin installed at `/var/www/resourcespace/plugins/hmcc_workspace`. It uses
+the ResourceSpace admin context (`HMCC_CRON_USER`, default user ref `1`) and
+runs `Hmcc\Review\Quarantine::purgeExpired()`.
 
 Recommended host crontab (daily quarantine purge; safe to run more often):
 
 ```cron
 # Daily 03:15 HKT: HMCC quarantine purge (idempotent, audited)
-15 3 * * * docker exec -w /var/www/resourcespace resourcespace11 php /opt/hmcc/hmcc_cron.php >> /var/log/hmcc_cron.log 2>&1
+15 3 * * * cd /srv/hmcc && docker cp scripts/hmcc_cron.php resourcespace11:/opt/hmcc/hmcc_cron.php && docker exec -w /var/www/resourcespace resourcespace11 php /opt/hmcc/hmcc_cron.php >> /var/log/hmcc_cron.log 2>&1
 ```
 
 Place a copy of `scripts/hmcc_cron.php` in a path visible inside the container
-(for example bind-mount it to `/opt/hmcc/hmcc_cron.php`).
+(for example bind-mount it to `/opt/hmcc/hmcc_cron.php`), or use the tested
+`docker cp` command in the crontab. Avoid overlapping runs.
 
 Tested command for the local demo (after `./scripts/dev_sync.sh`):
 
@@ -68,5 +224,73 @@ entry is safe because the script is idempotent:
 
 ```cron
 # Optional weekly Sunday 02:30 HKT: mirror any new official face rows
-30 2 * * 0 docker exec -w /var/www/resourcespace resourcespace11 php /opt/hmcc/sync_face_observations.php >> /var/log/hmcc_people_sync.log 2>&1
+30 2 * * 0 cd /srv/hmcc && docker cp scripts/sync_face_observations.php resourcespace11:/opt/hmcc/sync_face_observations.php && docker exec -w /var/www/resourcespace resourcespace11 php /opt/hmcc/sync_face_observations.php >> /var/log/hmcc_people_sync.log 2>&1
 ```
+
+## Backups and restore
+
+Use `scripts/backup.sh` nightly on the host and `scripts/restore_smoke.sh`
+quarterly (and after any backup configuration change). See the runbook for
+full schedule and secrets handling.
+
+```bash
+# Nightly (environment loaded from a root-only env file):
+set -a; . /etc/hmcc/backup.env; set +a
+/srv/hmcc/scripts/backup.sh
+
+# Quarterly restore smoke into a temporary database (auto-drops on exit):
+set -a; . /etc/hmcc/backup.env; set +a
+EXPECTED_RESOURCE_COUNT=334 scripts/restore_smoke.sh /var/backups/hmcc/db/hmcc-db-<timestamp>.sql.gz.age
+```
+
+- Database dumps use `mysqldump --single-transaction --routines --events --triggers`,
+  are gzipped and encrypted with `age` using `AGE_RECIPIENT` (or
+  `AGE_KEY_FILE`), stored locally and uploaded to B2 with `rclone copy`.
+- Originals are copied from the Wasabi remote to B2 with
+  `rclone copy --checksum` (append/update only, **no deletes**). Deletions in
+  B2 must be a deliberate lifecycle/retention action, not part of the nightly
+  job.
+- Restore drills always restore into a fresh temporary database named
+  `hmcc_restore_smoke_*` and never touch the production database.
+
+## Monitoring, logs and secrets rotation
+
+- **Logs:** `docker compose -f deploy/docker-compose.worker.yml logs -f hmcc-worker`
+  (JSON log rotation is configured); cron logs at `/var/log/hmcc_cron.log` and
+  `/var/log/hmcc_people_sync.log`; ResourceSpace Apache/PHP error logs for API
+  failures.
+- **Jobs/status UI:** leads with `hmcc_job_admin` open the module's `Jobs`
+  page (`#jobs`) to see queued/running/succeeded/failed/cancelled counts,
+  attempts, last errors, results and explicit retry for failed/cancelled
+  jobs. Failed jobs are never auto-deleted; automatic backoff is
+  `1m, 5m, 30m` by default.
+- **Health checks:** ping the public ResourceSpace URL, check `GET
+  /plugins/hmcc_workspace/pages/index.php` login redirect, watch worker
+  container restart count, check queue age/counts and B2/Wasabi backup sizes.
+- **Secrets:** store in root-only `/etc/hmcc/*.env` and `deploy/.env`
+  (`chmod 600`), never in git or compose files. Rotate Wasabi read-only worker
+  keys by issuing a new key, updating `.env`, recreating `hmcc-worker`, then
+  revoking the old key. Rotate DB password in MariaDB + ResourceSpace config +
+  `.env` during maintenance. Rotate B2/Wasabi rclone remotes and age
+  recipients per runbook; keep the old age identity until backups encrypted
+  with it have expired.
+
+## Quarantine, purge and licensing responsibilities
+
+- Rejected items remain in hidden `_Quarantine` until the event's quarantine
+  deadline/retention (`hmcc_quarantine_retention_days`, default 30 days).
+  Reopen is lead-only and allowed only before that deadline; purge runs only
+  from cron after the deadline, deletes only human-rejected resources, and
+  audits each purge. Reopened/cancelled events are never purged.
+- InsightFace `buffalo_l` licensing gate: face features must not be
+  enabled in production until Montala support/hosting coverage or a
+  commercial InsightFace license is confirmed.
+- Action tagging uses local Ollama only; no external AI provider or API keys.
+
+## End-to-end verification in the repo
+
+`./scripts/check_all.sh` runs the PHP suite, worker pytest, frontend
+tests/typecheck/build, and the end-to-end acceptance smoke against the running
+demo stack (with disposable fixtures and full cleanup). `scripts/e2e_smoke.sh`
+can be run alone; it never deletes pre-existing/orphan rows and restores the
+demo baseline after success or failure.

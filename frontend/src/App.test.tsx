@@ -15,6 +15,10 @@ vi.mock('./pages/ActionsPage', () => ({
   default: () => <div data-testid="actions-page-stub">Actions workspace</div>,
 }));
 
+vi.mock('./pages/JobsPage', () => ({
+  default: () => <div data-testid="jobs-page-stub">Jobs workspace</div>,
+}));
+
 afterEach(() => {
   cleanup();
   window.location.hash = '';
@@ -111,6 +115,70 @@ describe('App shell', () => {
 
     expect(screen.getByText('Library')).toBeInTheDocument();
     expect(screen.queryByText('Review')).not.toBeInTheDocument();
+    expect(screen.queryByText('Jobs')).not.toBeInTheDocument();
+  });
+
+  it('shows Jobs only with the jobs capability and routes #jobs to the Jobs page', () => {
+    expect(parseHashRoute('#jobs')).toEqual({ page: 'jobs' });
+
+    const { unmount } = render(
+      <App
+        bootstrap={bootstrapWith({
+          library: true,
+          review: true,
+          people: true,
+          actions: true,
+          jobs: true,
+        })}
+      />,
+    );
+    expect(screen.getByRole('link', { name: 'Jobs' })).toBeInTheDocument();
+    unmount();
+
+    render(
+      <App
+        bootstrap={bootstrapWith({
+          library: true,
+          review: true,
+          people: true,
+          actions: true,
+          jobs: false,
+        })}
+      />,
+    );
+    expect(screen.queryByRole('link', { name: 'Jobs' })).not.toBeInTheDocument();
+  });
+
+  it('routes #jobs with capability and falls back to placeholder without it', () => {
+    window.location.hash = '#jobs';
+    const { unmount } = render(
+      <App
+        bootstrap={bootstrapWith({
+          library: true,
+          review: true,
+          people: true,
+          actions: true,
+          jobs: true,
+        })}
+      />,
+    );
+    expect(screen.getByTestId('jobs-page-stub')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Jobs' })).toHaveClass('hmcc-nav-item-active');
+    unmount();
+
+    render(
+      <App
+        bootstrap={bootstrapWith({
+          library: true,
+          review: true,
+          people: true,
+          actions: true,
+          jobs: false,
+        })}
+      />,
+    );
+    expect(screen.queryByTestId('jobs-page-stub')).not.toBeInTheDocument();
+    expect(screen.getByText(/select a workspace/i)).toBeInTheDocument();
   });
 });
 
@@ -123,5 +191,16 @@ describe('buildNavItems', () => {
       actions: true,
     });
     expect(items.map((i) => i.label)).toEqual(['Library', 'Review', 'People', 'Actions']);
+  });
+
+  it('adds Jobs when the jobs capability is enabled', () => {
+    const items = buildNavItems({
+      library: true,
+      review: true,
+      people: true,
+      actions: true,
+      jobs: true,
+    });
+    expect(items.map((i) => i.label)).toEqual(['Library', 'Review', 'People', 'Actions', 'Jobs']);
   });
 });

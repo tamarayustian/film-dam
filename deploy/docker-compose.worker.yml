@@ -1,0 +1,152 @@
+# HMCC FILM worker production compose overlay
+#
+# Worker only: joins the existing ResourceSpace stack network (DB and app
+# sidecars), has NO published ports, reads the preview filestore read-only and
+# reads originals from Wasabi via read-only S3 credentials supplied in .env.
+# The optional local Ollama service starts only with:
+#   docker compose -f deploy/docker-compose.worker.yml --profile local-ollama up -d
+# In the locked production architecture Ollama runs on a separate internal
+# worker droplet; set HMCC_OLLAMA_URL there instead of enabling the profile.
+#
+# Validate without real secrets:
+#   docker compose -f deploy/docker-compose.worker.yml config
+# Copy deploy/.env.example to deploy/.env and fill real secrets on the host.
+
+services:
+  hmcc-worker:
+    image: ${HMCC_WORKER_IMAGE:-hmcc-worker:prod}
+    build:
+      context: ../worker
+      dockerfile: Dockerfile
+    container_name: ${HMCC_WORKER_CONTAINER:-hmcc-worker}
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    stop_grace_period: 30s
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+      HMCC_DB_HOST: ${HMCC_DB_HOST:-db}
+      HMCC_DB_PORT: ${HMCC_DB_PORT:-3306}
+      HMCC_DB_NAME: ${HMCC_DB_NAME:-resourcespace}
+      HMCC_DB_USER: ${HMCC_DB_USER:-resourcespace}
+      HMCC_DB_PASSWORD: ${HMCC_DB_PASSWORD:-}
+      HMCC_FILESTORE_PATH: /var/www/resourcespace/filestore
+      HMCC_FILESTORE_SCRAMBLE_KEY: ${HMCC_FILESTORE_SCRAMBLE_KEY:-}
+      HMCC_FILESTORE_EVENSPREAD: ${HMCC_FILESTORE_EVENSPREAD:-true}
+      HMCC_S3_ENDPOINT: ${HMCC_S3_ENDPOINT:-}
+      HMCC_S3_BUCKET: ${HMCC_S3_BUCKET:-}
+      HMCC_S3_ACCESS_KEY: ${HMCC_S3_ACCESS_KEY:-}
+      HMCC_S3_SECRET_KEY: ${HMCC_S3_SECRET_KEY:-}
+      HMCC_S3_PREFIX: ${HMCC_S3_PREFIX:-original/}
+      HMCC_WORKER_ID: ${HMCC_WORKER_ID:-}
+      HMCC_WORKER_POLL_SECONDS: ${HMCC_WORKER_POLL_SECONDS:-2}
+      HMCC_RETRY_BACKOFF_SECONDS: ${HMCC_RETRY_BACKOFF_SECONDS:-60,300,1800}
+      HMCC_CLIP_URL: ${HMCC_CLIP_URL:-http://clip:8000}
+      HMCC_CLIP_TIMEOUT_S: ${HMCC_CLIP_TIMEOUT_S:-30}
+      HMCC_FACES_URL: ${HMCC_FACES_URL:-http://faces:8001}
+      HMCC_FACES_TIMEOUT_S: ${HMCC_FACES_TIMEOUT_S:-30}
+      HMCC_OLLAMA_URL: ${HMCC_OLLAMA_URL:-http://ollama:11434}
+      HMCC_OLLAMA_ALLOWED_HOSTS: ${HMCC_OLLAMA_ALLOWED_HOSTS:-ollama}
+      HMCC_ACTION_MODEL: ${HMCC_ACTION_MODEL:-}
+      HMCC_ACTION_PROMPT_VERSION: ${HMCC_ACTION_PROMPT_VERSION:-v1}
+      HMCC_ACTION_MAX_FRAMES: ${HMCC_ACTION_MAX_FRAMES:-12}
+      HMCC_ACTION_TIMEOUT_S: ${HMCC_ACTION_TIMEOUT_S:-120}
+      HMCC_MIN_PREVIEW_PX: ${HMCC_MIN_PREVIEW_PX:-1000}
+      HMCC_PREVIEW_MAX_PX: ${HMCC_PREVIEW_MAX_PX:-1600}
+      HMCC_BLUR_PERCENTILE: ${HMCC_BLUR_PERCENTILE:-15}
+      HMCC_BLUR_ABS_THRESHOLD: ${HMCC_BLUR_ABS_THRESHOLD:-15}
+      HMCC_EXPOSURE_CLIP_FRACTION: ${HMCC_EXPOSURE_CLIP_FRACTION:-0.15}
+      HMCC_EXPOSURE_BRIGHT_MEAN: ${HMCC_EXPOSURE_BRIGHT_MEAN:-225}
+      HMCC_EXPOSURE_DARK_MEAN: ${HMCC_EXPOSURE_DARK_MEAN:-25}
+      HMCC_DUP_TIME_WINDOW_S: ${HMCC_DUP_TIME_WINDOW_S:-15}
+      HMCC_DUP_COSINE_THRESHOLD: ${HMCC_DUP_COSINE_THRESHOLD:-0.85}
+      HMCC_DUP_VIDEO_FRAMES: ${HMCC_DUP_VIDEO_FRAMES:-8}
+      HMCC_DUP_FRAME_AGGREGATE: ${HMCC_DUP_FRAME_AGGREGATE:-max}
+      HMCC_DUP_MAX_GROUP_SIZE: ${HMCC_DUP_MAX_GROUP_SIZE:-8}
+      HMCC_DUP_HASH_CORROBORATE: ${HMCC_DUP_HASH_CORROBORATE:-false}
+      HMCC_DUP_HASH_MAX_DISTANCE: ${HMCC_DUP_HASH_MAX_DISTANCE:-10}
+      HMCC_FACE_VIDEO_SAMPLES: ${HMCC_FACE_VIDEO_SAMPLES:-6}
+      HMCC_MIN_FACE_DET_SCORE: ${HMCC_MIN_FACE_DET_SCORE:-0.65}
+      HMCC_MIN_FACE_BBOX_PX: ${HMCC_MIN_FACE_BBOX_PX:-48}
+      HMCC_FACE_CLUSTER_THRESHOLD: ${HMCC_FACE_CLUSTER_THRESHOLD:-0.62}
+      HMCC_VIDEO_SAMPLE_FRAMES: ${HMCC_VIDEO_SAMPLE_FRAMES:-6}
+      HMCC_VIDEO_MIN_DURATION_S: ${HMCC_VIDEO_MIN_DURATION_S:-2}
+      HMCC_VIDEO_MAX_DURATION_S: ${HMCC_VIDEO_MAX_DURATION_S:-120}
+      HMCC_VIDEO_MOTION_THRESHOLD: ${HMCC_VIDEO_MOTION_THRESHOLD:-25}
+    volumes:
+      - type: bind
+        source: ${HMCC_FILESTORE_PATH:-/srv/resourcespace/filestore}
+        target: /var/www/resourcespace/filestore
+        read_only: true
+    networks:
+      - rs-internal
+      - ollama-internal
+    # No ports are published: the worker is only reachable inside the private
+    # Compose network and owns no HTTP endpoint.
+    expose: []
+    deploy:
+      resources:
+        limits:
+          cpus: "${HMCC_WORKER_CPUS:-2.0}"
+          memory: ${HMCC_WORKER_MEMORY:-4g}
+        reservations:
+          cpus: "${HMCC_WORKER_CPUS_RESERVED:-0.5}"
+          memory: ${HMCC_WORKER_MEMORY_RESERVED:-1g}
+    logging:
+      driver: json-file
+      options:
+        max-size: "${HMCC_LOG_MAX_SIZE:-10m}"
+        max-file: "${HMCC_LOG_MAX_FILE:-5}"
+
+  # Optional local Ollama for single-host dev/pilot. Locked production keeps
+  # Ollama on a separate internal droplet; keep this profile disabled there.
+  ollama:
+    image: ${HMCC_OLLAMA_IMAGE:-ollama/ollama:latest}
+    profiles:
+      - local-ollama
+    container_name: ${HMCC_OLLAMA_CONTAINER:-hmcc-ollama}
+    restart: unless-stopped
+    environment:
+      OLLAMA_HOST: 0.0.0.0:11434
+      OLLAMA_KEEP_ALIVE: ${OLLAMA_KEEP_ALIVE:-5m}
+      OLLAMA_NUM_PARALLEL: ${OLLAMA_NUM_PARALLEL:-1}
+      OLLAMA_MAX_LOADED_MODELS: ${OLLAMA_MAX_LOADED_MODELS:-1}
+    volumes:
+      - ollama_models:/root/.ollama
+    networks:
+      - ollama-internal
+    # No published ports: only containers on ollama-internal can reach it.
+    healthcheck:
+      test: ["CMD-SHELL", "ollama list >/dev/null 2>&1 || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "${HMCC_LOG_MAX_SIZE:-10m}"
+        max-file: "${HMCC_LOG_MAX_FILE:-5}"
+
+volumes:
+  ollama_models:
+    name: ${HMCC_OLLAMA_VOLUME:-hmcc_ollama_models}
+
+networks:
+  # Existing private network of the ResourceSpace production stack (DB, app,
+  # clip, faces). Name it explicitly or override HMCC_RS_NETWORK.
+  rs-internal:
+    external: true
+    name: ${HMCC_RS_NETWORK:-rs-internal}
+  # Private worker <-> Ollama network. No ports are published; in production
+  # Ollama is on a separate host reachable only via private networking/VPN.
+  ollama-internal:
+    name: ${HMCC_OLLAMA_NETWORK:-hmcc-ollama-internal}
+    driver: bridge

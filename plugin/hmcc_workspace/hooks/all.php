@@ -18,6 +18,16 @@ function HookHmcc_workspaceAllSearch_pipeline_setup($search, $select, $sql_join,
 }
 
 /**
+ * Lightweight legacy-page brand polish only. The modern SPA shell renders
+ * its own <head> and does not include the legacy ResourceSpace header, so
+ * this hook never affects pages/index.php.
+ */
+function HookHmcc_workspaceAllAdditionalheaderjs()
+{
+    echo '<meta name="theme-color" content="#00558c">' . "\n";
+}
+
+/**
  * Allow the core upload_file() permission check only while our Uploader has
  * already verified hmcc_review capability and batch assignment.
  */

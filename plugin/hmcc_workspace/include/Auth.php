@@ -108,6 +108,7 @@ class Auth
             'manage_events' => self::can('hmcc_manage_events'),
             'people'  => self::can('hmcc_people_manage'),
             'actions' => self::can('hmcc_action_review'),
+            'jobs'    => self::can('hmcc_job_admin'),
         );
     }
 }

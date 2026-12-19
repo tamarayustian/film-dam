@@ -15,6 +15,7 @@ export interface BootstrapCapabilities {
   review: boolean;
   people: boolean;
   actions: boolean;
+  jobs?: boolean;
   manage_events?: boolean;
 }
 

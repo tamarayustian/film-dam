@@ -539,6 +539,10 @@ class Finalizer
                         self::ownerLabel($ownerAccountId)
                     );
                 }
+                // Release staging group ACL now that the asset is in the
+                // visible Library; normal ResourceSpace workspace/collection
+                // ACLs apply to finalized library resources.
+                self::setKeptResourceAccess($resourceId);
                 unset($GLOBALS['get_resource_data_cache'][$resourceId]);
                 unset($GLOBALS['resource_access_cache'][$resourceId]);
 
@@ -624,6 +628,10 @@ class Finalizer
                             );
                         }
                     }
+                    // Keep quarantined rejects restricted to lead/admin groups
+                    // (including resources previously finalized then rejected
+                    // on reopen).
+                    self::setQuarantineResourceAccess($resourceId);
                 }
 
                 $preserveQuarantine = $beforeQ !== null && $beforeQ !== '' && $beforeP !== null && $beforeP !== '';
@@ -879,6 +887,33 @@ class Finalizer
             return (int) $libraryCollection['user'];
         }
         return 1;
+    }
+
+    private static function setKeptResourceAccess(int $resourceId): void
+    {
+        ps_query(
+            'UPDATE resource SET access = ? WHERE ref = ?',
+            array('i', RESOURCE_ACCESS_FULL, 'i', $resourceId)
+        );
+        ps_query('DELETE FROM resource_custom_access WHERE resource = ?', array('i', $resourceId));
+    }
+
+    private static function setQuarantineResourceAccess(int $resourceId): void
+    {
+        ps_query(
+            'UPDATE resource SET access = ? WHERE ref = ?',
+            array('i', RESOURCE_ACCESS_CUSTOM_GROUP, 'i', $resourceId)
+        );
+        ps_query('DELETE FROM resource_custom_access WHERE resource = ?', array('i', $resourceId));
+        foreach (array_values(array_unique(array_map('intval', Setup::leadGroupIds()))) as $groupId) {
+            if ($groupId <= 0) {
+                continue;
+            }
+            ps_query(
+                'INSERT INTO resource_custom_access (resource, usergroup, user, access) VALUES (?, ?, NULL, ?)',
+                array('i', $resourceId, 'i', $groupId, 'i', RESOURCE_ACCESS_FULL)
+            );
+        }
     }
 
     private static function mirrorLibraryAccess(int $libraryCollectionId, int $finalCollectionId): void

@@ -5,13 +5,14 @@ import EventsPage from './pages/EventsPage';
 import ReviewPage from './pages/ReviewPage';
 import PeoplePage from './pages/PeoplePage';
 import ActionsPage from './pages/ActionsPage';
+import JobsPage from './pages/JobsPage';
 
 export interface NavItem {
   id: string;
   label: string;
 }
 
-export type AppPage = 'library' | 'review' | 'people' | 'actions';
+export type AppPage = 'library' | 'review' | 'people' | 'actions' | 'jobs';
 
 export interface AppRoute {
   page: AppPage;
@@ -29,6 +30,9 @@ export function buildNavItems(capabilities: BootstrapCapabilities): NavItem[] {
   }
   if (capabilities.actions) {
     items.push({ id: 'actions', label: 'Actions' });
+  }
+  if (capabilities.jobs) {
+    items.push({ id: 'jobs', label: 'Jobs' });
   }
   return items;
 }
@@ -71,7 +75,7 @@ export function parseHashRoute(hash: string): AppRoute {
     }
     return route;
   }
-  if (page === 'library' || page === 'people' || page === 'actions') {
+  if (page === 'library' || page === 'people' || page === 'actions' || page === 'jobs') {
     return { page };
   }
   return { page: 'library' };
@@ -94,6 +98,7 @@ export default function App({ bootstrap = null }: AppProps) {
     review: false,
     people: false,
     actions: false,
+    jobs: false,
   };
   const navItems = useMemo(() => buildNavItems(capabilities), [capabilities]);
   const user = bootstrap?.user;
@@ -143,6 +148,8 @@ export default function App({ bootstrap = null }: AppProps) {
           <PeoplePage bootstrap={bootstrap} />
         ) : route.page === 'actions' ? (
           <ActionsPage bootstrap={bootstrap} />
+        ) : route.page === 'jobs' && capabilities.jobs ? (
+          <JobsPage bootstrap={bootstrap} />
         ) : (
           <p className="hmcc-placeholder">Select a workspace.</p>
         )}

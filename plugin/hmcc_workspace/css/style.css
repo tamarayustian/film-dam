@@ -1,7 +1,51 @@
-/* HMCC Workspace — brand variables only. Layout is owned by the SPA shell. */
+/*
+ * HMCC Workspace — lightweight legacy-page brand polish.
+ *
+ * Loaded by ResourceSpace on legacy admin/employee pages only. The modern
+ * SPA shell in pages/index.php serves its own bundled stylesheet and does not
+ * use this file. Keep this file to brand variables, typography and focus
+ * states only — no layout or chrome changes.
+ */
 :root {
     --hmcc-brand-primary: #00558c;
+    --hmcc-brand-primary-dark: #003f69;
     --hmcc-brand-accent: #f2a900;
     --hmcc-brand-surface: #ffffff;
     --hmcc-brand-ink: #1a1a1a;
+    --hmcc-brand-muted: #5a6572;
+    --hmcc-focus-ring: 0 0 0 3px rgba(242, 169, 0, 0.45);
+}
+
+::selection {
+    background: rgba(0, 85, 140, 0.18);
+}
+
+a {
+    color: var(--hmcc-brand-primary);
+}
+
+a:hover {
+    color: var(--hmcc-brand-primary-dark);
+}
+
+a:focus-visible,
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[tabindex]:focus-visible {
+    outline: 2px solid var(--hmcc-brand-accent);
+    outline-offset: 2px;
+}
+
+button,
+input,
+select,
+textarea {
+    font-family: inherit;
+}
+
+.hmcc-legacy-note {
+    color: var(--hmcc-brand-muted);
+    font-size: 0.9rem;
 }
