@@ -968,18 +968,19 @@ def test_cluster_faces_handles_malformed_blob_and_bbox_as_skipped_quality():
 # ---------------------------------------------------------------------------
 # Registry / env config
 # ---------------------------------------------------------------------------
-def test_job_handlers_registered_without_suggest_actions():
+def test_job_handlers_registered_with_suggest_actions():
     from hmcc_worker import main
     from hmcc_worker.jobs import (
         JOB_HANDLERS,
         PYTHON_JOB_TYPES,
         cluster_faces,
         detect_faces_item,
+        suggest_actions,
     )
 
     assert JOB_HANDLERS["detect_faces_item"] is detect_faces_item.process
     assert JOB_HANDLERS["cluster_faces"] is cluster_faces.process
-    assert "suggest_actions" not in JOB_HANDLERS
+    assert JOB_HANDLERS["suggest_actions"] is suggest_actions.process
     for job_type in (
         "analyze_item",
         "group_duplicates",

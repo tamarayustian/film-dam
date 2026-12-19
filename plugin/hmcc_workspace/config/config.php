@@ -40,6 +40,7 @@ $hmcc_action_endpoint = 'http://ollama:11434';
 $hmcc_action_model = '';
 $hmcc_action_prompt_version = 'v1';
 $hmcc_action_max_frames = 12;
+$hmcc_action_backfill_limit = 50;
 
 // Worker / job.
 $hmcc_worker_poll_seconds = 2;

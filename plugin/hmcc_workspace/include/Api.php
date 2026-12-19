@@ -20,6 +20,7 @@ require_once __DIR__ . '/Review/Uploader.php';
 require_once __DIR__ . '/Review/ReviewService.php';
 require_once __DIR__ . '/Review/Finalizer.php';
 require_once __DIR__ . '/People/PeopleService.php';
+require_once __DIR__ . '/Actions/ActionRun.php';
 
 class ApiException extends \RuntimeException
 {
@@ -164,6 +165,7 @@ class Api
         self::register('people.rename', array(self::class, 'peopleRename'), true);
         self::register('people.ignore', array(self::class, 'peopleIgnore'), true);
         self::register('people.face_crop', array(self::class, 'peopleFaceCrop'));
+        self::register('actions.backfill', array(self::class, 'actionsBackfill'), true);
     }
 
     /**
@@ -648,6 +650,30 @@ class Api
         unset($crop['bytes']);
         $crop['size_bytes'] = $bytesLength;
         return $crop;
+    }
+
+    /**
+     * `actions.backfill` mutation: enqueue deduped suggest_actions jobs for an
+     * explicit scope (event_id / collection_id / resource_ids). Mutations are
+     * CSRF-gated by Api::handle; ActionRun re-checks the actor capability.
+     */
+    private static function actionsBackfill(array $input): array
+    {
+        self::requireAuthenticated();
+        $payload = self::reviewPayload($input);
+        $scope = array();
+        if (array_key_exists('scope', $payload) && $payload['scope'] !== null) {
+            if (!is_array($payload['scope'])) {
+                self::error('invalid_scope', 'scope must be an object', 400);
+            }
+            $scope = $payload['scope'];
+        }
+        foreach (array('event_id', 'collection_id', 'resource_ids', 'limit') as $key) {
+            if (array_key_exists($key, $payload)) {
+                $scope[$key] = $payload[$key];
+            }
+        }
+        return \Hmcc\Actions\ActionRun::backfill(self::currentUserId(), $scope);
     }
 
     private static function currentUserId(): int

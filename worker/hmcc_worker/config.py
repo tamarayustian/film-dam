@@ -16,6 +16,12 @@ Duplicate grouping / local CLIP environment variables (defaults in parens):
 * ``HMCC_MIN_FACE_DET_SCORE`` (0.65) — minimum face detection score.
 * ``HMCC_MIN_FACE_BBOX_PX`` (48) — minimum face bbox width/height in pixels.
 * ``HMCC_FACE_CLUSTER_THRESHOLD`` (0.62) — minimum cosine similarity for clustering.
+* ``HMCC_OLLAMA_URL`` (http://ollama:11434) — local/private Ollama endpoint only.
+* ``HMCC_ACTION_MODEL`` (empty) — local Ollama vision model (required for jobs).
+* ``HMCC_ACTION_PROMPT_VERSION`` (v1) — fixed action prompt version.
+* ``HMCC_ACTION_MAX_FRAMES`` (12) — max evenly sampled video frames per asset.
+* ``HMCC_ACTION_TIMEOUT_S`` (120) — local Ollama request timeout.
+* ``HMCC_OLLAMA_ALLOWED_HOSTS`` (empty) — optional comma-separated private hostnames.
 """
 from __future__ import annotations
 
@@ -63,9 +69,13 @@ class Config:
     s3_secret_key: str = ""
     s3_prefix: str = "original/"
 
-    # Local Ollama (reserved for later action-suggestion tasks; this task makes no calls)
+    # Local Ollama action suggestion client (local/private endpoints only)
     ollama_url: str = "http://ollama:11434"
     action_model: str = ""
+    action_prompt_version: str = "v1"
+    action_max_frames: int = 12
+    action_timeout_s: float = 120.0
+    action_allowed_hosts: tuple[str, ...] = ()
 
     # Worker loop
     worker_id: str = field(
@@ -154,6 +164,14 @@ class Config:
             s3_prefix=get("HMCC_S3_PREFIX", "original/"),
             ollama_url=get("HMCC_OLLAMA_URL", "http://ollama:11434"),
             action_model=get("HMCC_ACTION_MODEL", ""),
+            action_prompt_version=get("HMCC_ACTION_PROMPT_VERSION", "v1"),
+            action_max_frames=get_int("HMCC_ACTION_MAX_FRAMES", 12),
+            action_timeout_s=get_float("HMCC_ACTION_TIMEOUT_S", 120.0),
+            action_allowed_hosts=tuple(
+                part.strip().lower()
+                for part in str(get("HMCC_OLLAMA_ALLOWED_HOSTS", "") or "").split(",")
+                if part.strip()
+            ),
             worker_id=worker_id,
             poll_seconds=get_float("HMCC_WORKER_POLL_SECONDS", 2.0),
             retry_backoff_seconds=_int_tuple(
