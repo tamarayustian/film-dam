@@ -131,6 +131,7 @@ function test_peopleservice()
     require_once '/var/www/resourcespace/plugins/hmcc_workspace/include/Auth.php';
     require_once '/var/www/resourcespace/plugins/hmcc_workspace/include/Library.php';
     require_once '/var/www/resourcespace/plugins/hmcc_workspace/include/People/PeopleService.php';
+    require_once '/var/www/resourcespace/plugins/hmcc_workspace/include/People/FaceObservationSync.php';
     include_plugin_config('hmcc_workspace');
 
     $token = 'PPL' . strtoupper(bin2hex(random_bytes(4)));
@@ -153,6 +154,9 @@ function test_peopleservice()
         'baselines' => $baselines,
         'extra' => $extraBaselines,
         'label_baseline' => $labelBaseline,
+        'quarantine_collection_id' => 0,
+        'quarantine_collection_created' => false,
+        'quarantine_linked_resource' => 0,
     );
 
     try {
@@ -180,7 +184,7 @@ function test_peopleservice()
         $fixtures['users'] = array($leadUser, $reviewerUser, $viewerUser);
 
         $resourceRefs = array();
-        foreach (array('A', 'B', 'C', 'D', 'E', 'F', 'G') as $label) {
+        foreach (array('A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L') as $label) {
             $ref = (int) create_resource(1, 0, 1, 'hmcc_people_test', 'jpg', false);
             test_assert($ref > 0, "people test resource $label should be created");
             $resourceRefs[$label] = $ref;
@@ -190,6 +194,11 @@ function test_peopleservice()
             $resourceRefs['A'], $resourceRefs['B'], $resourceRefs['C'], $resourceRefs['D'],
             $resourceRefs['E'], $resourceRefs['F'], $resourceRefs['G'],
         );
+        $resH = $resourceRefs['H'];
+        $resI = $resourceRefs['I'];
+        $resJ = $resourceRefs['J'];
+        $resK = $resourceRefs['K'];
+        $resL = $resourceRefs['L'];
 
         // Official resource_face fixtures for photo observations.
         $rfA1 = hmcc_people_test_add_resource_face($resA);
@@ -288,15 +297,6 @@ function test_peopleservice()
                 'denied rename',
                 403
             );
-            if ($deniedUser === $viewerUser) {
-                hmcc_review_test_expect_error(
-                    static function (): void {
-                        \Hmcc\People\PeopleService::faceCrop(1);
-                    },
-                    'denied face crop',
-                    403
-                );
-            }
         }
         // Lead fixture with mismatched actor ID is rejected server-side.
         setup_user(get_user($leadUser));
@@ -847,6 +847,347 @@ function test_peopleservice()
         }
         test_assert($hasVideoMember, 'suggestions should include the split video-frame candidate member');
 
+        // --- ACL / hidden-collection filtering (People APIs + face crop) ----
+        // Capture Alice's readable counts before adding hidden/restricted
+        // resources; filtered counts must not change afterwards.
+        $aliceFaceBefore = (int) ($aliceSummary['face_count'] ?? 0);
+        $aliceAssetBefore = (int) ($aliceSummary['asset_count'] ?? 0);
+        $aliceCoverBefore = $aliceSummary['cover_observation_id'] ?? null;
+
+        // Disposable official rows/observations for AC/filter tests.
+        $secretRestrictedTitle = 'Secret Restricted Title ' . $token;
+        $secretQuarantineTitle = 'Secret Quarantine Title ' . $token;
+        $secretArchivedTitle = 'Secret Archived Title ' . $token;
+        $rfJ1 = hmcc_people_test_add_resource_face($resJ);
+        $rfJ2 = hmcc_people_test_add_resource_face($resJ, '[60,10,95,55]');
+        $obsJ1 = hmcc_people_test_add_observation($resJ, $rfJ1);
+        $obsJ2 = hmcc_people_test_add_observation($resJ, $rfJ2, 'resource_face', null, '[60,10,95,55]');
+        $rfK1 = hmcc_people_test_add_resource_face($resK);
+        $rfK2 = hmcc_people_test_add_resource_face($resK, '[60,10,95,55]');
+        $rfK3 = hmcc_people_test_add_resource_face($resK, '[20,60,70,110]');
+        $obsK1 = hmcc_people_test_add_observation($resK, $rfK1);
+        $obsK2 = hmcc_people_test_add_observation($resK, $rfK2, 'resource_face', null, '[60,10,95,55]');
+        $obsK3 = hmcc_people_test_add_observation($resK, $rfK3, 'resource_face', null, '[20,60,70,110]');
+        $rfB3 = hmcc_people_test_add_resource_face($resB, '[20,60,70,110]');
+        $obsB3 = hmcc_people_test_add_observation($resB, $rfB3, 'resource_face', null, '[20,60,70,110]');
+        $rfL1 = hmcc_people_test_add_resource_face($resL);
+        $obsL1 = hmcc_people_test_add_observation($resL, $rfL1);
+
+        // Restricted resource J: confirm a "Hidden Only" person and create a
+        // candidate suggestion while J is readable, then restrict J to the
+        // admin group so the lead manager cannot read it.
+        $clusterJ = hmcc_people_test_add_cluster('candidate');
+        hmcc_people_test_add_member($clusterJ, $obsJ1, $resJ);
+        $hiddenPersonConfirm = \Hmcc\People\PeopleService::confirmCluster($clusterJ, 'Hidden Only', null, $leadUser);
+        $hiddenPersonId = (int) ($hiddenPersonConfirm['person']['id'] ?? 0);
+        $clusterJRestricted = hmcc_people_test_add_cluster('candidate', $aliceId);
+        hmcc_people_test_add_member($clusterJRestricted, $obsJ2, $resJ);
+
+        // Quarantined resource K: assign a confirmed face to Alice, plus a
+        // hidden-only candidate and a mixed candidate (K hidden + B readable).
+        $clusterK = hmcc_people_test_add_cluster('candidate');
+        hmcc_people_test_add_member($clusterK, $obsK1, $resK);
+        \Hmcc\People\PeopleService::assignToPerson($clusterK, $aliceId, $leadUser);
+        $clusterKOnly = hmcc_people_test_add_cluster('candidate', $aliceId);
+        hmcc_people_test_add_member($clusterKOnly, $obsK3, $resK);
+        $clusterMixed = hmcc_people_test_add_cluster('candidate', $aliceId);
+        hmcc_people_test_add_member($clusterMixed, $obsK2, $resK);
+        hmcc_people_test_add_member($clusterMixed, $obsB3, $resB);
+
+        // Archived resource L candidate (must be excluded for every viewer).
+        $clusterL = hmcc_people_test_add_cluster('candidate', $aliceId);
+        hmcc_people_test_add_member($clusterL, $obsL1, $resL);
+
+        // Titles that must never appear in filtered People API payloads.
+        $titleErrors = array();
+        update_field($resJ, 8, $secretRestrictedTitle, $titleErrors, false);
+        update_field($resK, 8, $secretQuarantineTitle, $titleErrors, false);
+        update_field($resL, 8, $secretArchivedTitle, $titleErrors, false);
+
+        // Find/create a disposable hidden _Quarantine collection and link K.
+        $quarantineRows = ps_query("SELECT ref FROM collection WHERE name = '_Quarantine' ORDER BY ref ASC LIMIT 1", array());
+        if (count($quarantineRows) > 0) {
+            $quarantineId = (int) $quarantineRows[0]['ref'];
+        } else {
+            $quarantineId = hmcc_review_test_create_collection('_Quarantine', 1);
+            $fixtures['quarantine_collection_created'] = true;
+        }
+        $fixtures['quarantine_collection_id'] = $quarantineId;
+        $fixtures['quarantine_linked_resource'] = $resK;
+        ps_query(
+            'INSERT IGNORE INTO collection_resource (collection, resource) VALUES (?, ?)',
+            array('i', $quarantineId, 'i', $resK)
+        );
+
+        // Restrict J to admin group only and archive L.
+        setup_user(get_user(1));
+        $adminUserData = get_user(1);
+        $adminGroupId = (int) ($adminUserData['usergroup'] ?? 0);
+        ps_query(
+            'UPDATE resource SET access = ? WHERE ref = ?',
+            array('i', RESOURCE_ACCESS_CUSTOM_GROUP, 'i', $resJ)
+        );
+        ps_query(
+            'INSERT INTO resource_custom_access (resource, usergroup, user, access) VALUES (?, ?, NULL, ?)',
+            array('i', $resJ, 'i', $adminGroupId, 'i', RESOURCE_ACCESS_FULL)
+        );
+        ps_query('UPDATE resource SET archive = 1 WHERE ref = ?', array('i', $resL));
+        $GLOBALS['get_resource_data_cache'] = array();
+        $GLOBALS['resource_access_cache'] = array();
+
+        // Lead manager (hmcc_people_manage, no access to J) sees only
+        // readable resources in people counts/covers and suggestions.
+        setup_user(get_user($leadUser));
+        $GLOBALS['get_resource_data_cache'] = array();
+        $GLOBALS['resource_access_cache'] = array();
+        $leadPeopleAfter = \Hmcc\People\PeopleService::listPeople();
+        $leadPeopleByName = array();
+        foreach ($leadPeopleAfter as $personRow) {
+            $leadPeopleByName[$personRow['display_name']] = $personRow;
+        }
+        $leadAlice = $leadPeopleByName['Alice Chen'] ?? array();
+        test_assert(
+            (int) ($leadAlice['face_count'] ?? -1) === $aliceFaceBefore
+                && (int) ($leadAlice['asset_count'] ?? -1) === $aliceAssetBefore
+                && ($leadAlice['cover_observation_id'] ?? null) === $aliceCoverBefore,
+            'listPeople must exclude hidden/quarantine/unreadable resources from counts/covers, got '
+                . var_export($leadAlice, true)
+        );
+        $leadHiddenOnly = $leadPeopleByName['Hidden Only'] ?? null;
+        test_assert(
+            is_array($leadHiddenOnly)
+                && (int) ($leadHiddenOnly['face_count'] ?? -1) === 0
+                && (int) ($leadHiddenOnly['asset_count'] ?? -1) === 0
+                && ($leadHiddenOnly['cover_url'] ?? null) === null
+                && ($leadHiddenOnly['cover_observation_id'] ?? null) === null,
+            'listPeople must not expose restricted-resource counts/covers, got '
+                . var_export($leadHiddenOnly, true)
+        );
+
+        $leadSuggestions = \Hmcc\People\PeopleService::listSuggestions();
+        $leadSuggestionIds = array_column($leadSuggestions, 'id');
+        $leadMixed = null;
+        foreach ($leadSuggestions as $suggestion) {
+            if ((int) $suggestion['id'] === $clusterMixed) {
+                $leadMixed = $suggestion;
+            }
+        }
+        test_assert(
+            !in_array($clusterKOnly, $leadSuggestionIds, true)
+                && !in_array($clusterJRestricted, $leadSuggestionIds, true)
+                && !in_array($clusterL, $leadSuggestionIds, true),
+            'listSuggestions must omit clusters whose resources are hidden/restricted/archived, got '
+                . var_export($leadSuggestionIds, true)
+        );
+        test_assert(
+            is_array($leadMixed)
+                && (int) ($leadMixed['face_count'] ?? 0) === 1
+                && (int) ($leadMixed['asset_count'] ?? 0) === 1
+                && ($leadMixed['resources'] ?? null) === array($resB)
+                && count($leadMixed['members'] ?? array()) === 1
+                && (int) ($leadMixed['members'][0]['id'] ?? 0) === $obsB3
+                && (int) ($leadMixed['members'][0]['resource_id'] ?? 0) === $resB,
+            'mixed suggestion should only include readable members/resources, got '
+                . var_export($leadMixed, true)
+        );
+        $leadSuggestionJson = json_encode($leadSuggestions, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        $leakedHiddenResource = false;
+        $leakedHiddenObs = false;
+        foreach ($leadSuggestions as $suggestion) {
+            foreach (($suggestion['resources'] ?? array()) as $resId) {
+                if (in_array((int) $resId, array($resJ, $resK, $resL), true)) {
+                    $leakedHiddenResource = true;
+                }
+            }
+            foreach (($suggestion['members'] ?? array()) as $member) {
+                if (in_array((int) ($member['resource_id'] ?? 0), array($resJ, $resK, $resL), true)
+                    || in_array((int) ($member['id'] ?? 0), array($obsJ1, $obsJ2, $obsK1, $obsK2, $obsK3, $obsL1), true)) {
+                    $leakedHiddenObs = true;
+                }
+            }
+        }
+        test_assert(
+            !$leakedHiddenResource
+                && !$leakedHiddenObs
+                && !str_contains((string) $leadSuggestionJson, $secretRestrictedTitle)
+                && !str_contains((string) $leadSuggestionJson, $secretQuarantineTitle)
+                && !str_contains((string) $leadSuggestionJson, $secretArchivedTitle),
+            'suggestion payload must not leak hidden/restricted titles or observations'
+        );
+        // Asset face strip/filtering for restricted, hidden and archived resources.
+        hmcc_review_test_expect_error(
+            static function () use ($resJ): void {
+                \Hmcc\Library::asset($resJ);
+            },
+            'restricted asset asset() denied',
+            403
+        );
+        hmcc_review_test_expect_error(
+            static function () use ($resK): void {
+                \Hmcc\Library::asset($resK);
+            },
+            'quarantine asset asset() denied',
+            403
+        );
+        hmcc_review_test_expect_error(
+            static function () use ($resL): void {
+                \Hmcc\Library::asset($resL);
+            },
+            'archived asset asset() denied',
+            403
+        );
+        test_assert(
+            \Hmcc\People\PeopleService::faceObservationsForAsset($resJ) === array()
+                && \Hmcc\People\PeopleService::faceObservationsForAsset($resK) === array()
+                && \Hmcc\People\PeopleService::faceObservationsForAsset($resL) === array(),
+            'faceObservationsForAsset must return nothing for unreadable/hidden/archived resources'
+        );
+        hmcc_review_test_expect_error(
+            static function () use ($obsJ1): void {
+                \Hmcc\People\PeopleService::faceCrop($obsJ1);
+            },
+            'restricted face crop denied for lead',
+            403
+        );
+        hmcc_review_test_expect_error(
+            static function () use ($obsK1): void {
+                \Hmcc\People\PeopleService::faceCrop($obsK1);
+            },
+            'quarantine face crop denied for lead',
+            403
+        );
+        hmcc_review_test_expect_error(
+            static function () use ($obsL1): void {
+                \Hmcc\People\PeopleService::faceCrop($obsL1);
+            },
+            'archived face crop denied for lead',
+            403
+        );
+
+        // Admin can read restricted J (counts appear) but never hidden
+        // _Quarantine or archived resources.
+        setup_user(get_user(1));
+        $GLOBALS['get_resource_data_cache'] = array();
+        $GLOBALS['resource_access_cache'] = array();
+        $adminPeople = array();
+        foreach (\Hmcc\People\PeopleService::listPeople() as $personRow) {
+            $adminPeople[$personRow['display_name']] = $personRow;
+        }
+        test_assert(
+            (int) ($adminPeople['Hidden Only']['face_count'] ?? 0) === 1
+                && (int) ($adminPeople['Hidden Only']['asset_count'] ?? 0) === 1
+                && (int) ($adminPeople['Alice Chen']['face_count'] ?? -1) === $aliceFaceBefore
+                && (int) ($adminPeople['Alice Chen']['asset_count'] ?? -1) === $aliceAssetBefore,
+            'admin listPeople should include readable restricted J but not hidden/archived resources, got '
+                . var_export($adminPeople, true)
+        );
+        $adminSuggestions = \Hmcc\People\PeopleService::listSuggestions();
+        $adminSuggestionIds = array_column($adminSuggestions, 'id');
+        $adminMixed = null;
+        foreach ($adminSuggestions as $suggestion) {
+            if ((int) $suggestion['id'] === $clusterMixed) {
+                $adminMixed = $suggestion;
+            }
+        }
+        test_assert(
+            in_array($clusterJRestricted, $adminSuggestionIds, true)
+                && !in_array($clusterKOnly, $adminSuggestionIds, true)
+                && !in_array($clusterL, $adminSuggestionIds, true)
+                && is_array($adminMixed)
+                && ($adminMixed['resources'] ?? null) === array($resB),
+            'admin suggestions should respect ACL (J visible) but always exclude quarantine/archived, got '
+                . var_export($adminSuggestionIds, true)
+        );
+        hmcc_review_test_expect_error(
+            static function () use ($obsK1): void {
+                \Hmcc\People\PeopleService::faceCrop($obsK1);
+            },
+            'quarantine face crop denied for admin',
+            403
+        );
+        setup_user(get_user($leadUser));
+        $GLOBALS['get_resource_data_cache'] = array();
+        $GLOBALS['resource_access_cache'] = array();
+
+        // --- sync_face_observations core class: limit + idempotency ----------
+        $rfH1 = hmcc_people_test_add_resource_face($resH);
+        $rfH2 = hmcc_people_test_add_resource_face($resH, '[60,10,95,55]');
+        $rfH3 = hmcc_people_test_add_resource_face($resH, '[20,60,70,110]');
+        $rfI1 = hmcc_people_test_add_resource_face($resI, 'not-json');
+        $rfI2 = hmcc_people_test_add_resource_face($resI, '[5,5,45,45]');
+        $jobsBeforeSync = (int) ps_value('SELECT COUNT(*) AS `value` FROM hmcc_job', array(), 0);
+
+        // Dry run: valid row counted, invalid skipped, no writes, no job.
+        $dry = \Hmcc\People\FaceObservationSync::run(0, true, true, array($resI));
+        test_assert(
+            (int) $dry['scanned'] === 2
+                && (int) $dry['existing'] === 0
+                && (int) $dry['to_insert'] === 1
+                && (int) $dry['inserted'] === 0
+                && (int) $dry['skipped_invalid'] === 1
+                && (int) $dry['limited_out'] === 0
+                && $dry['enqueued_cluster'] === false
+                && (int) ps_value(
+                    "SELECT COUNT(*) AS `value` FROM hmcc_face_observation WHERE resource_id = ? AND source = 'resource_face'",
+                    array('i', $resI),
+                    0
+                ) === 0
+                && (int) ps_value('SELECT COUNT(*) AS `value` FROM hmcc_job', array(), 0) === $jobsBeforeSync,
+            'sync dry-run should not insert rows or enqueue jobs, got ' . var_export($dry, true)
+        );
+
+        // Actual limited backfill: 3 valid rows on H, limit 2.
+        $sync1 = \Hmcc\People\FaceObservationSync::run(2, false, false, array($resH));
+        test_assert(
+            (int) $sync1['scanned'] === 3
+                && (int) $sync1['existing'] === 0
+                && (int) $sync1['to_insert'] === 2
+                && (int) $sync1['inserted'] === 2
+                && (int) $sync1['limited_out'] === 1
+                && $sync1['enqueued_cluster'] === false,
+            'sync --limit=2 should plan/insert only 2 rows, got ' . var_export($sync1, true)
+        );
+        $syncRefs1 = array_map(
+            'intval',
+            ps_array(
+                "SELECT source_ref AS value FROM hmcc_face_observation WHERE resource_id = ? AND source = 'resource_face' ORDER BY source_ref",
+                array('i', $resH)
+            )
+        );
+        test_assert(
+            $syncRefs1 === array($rfH1, $rfH2)
+                && (int) ps_value(
+                    "SELECT COUNT(*) AS `value` FROM hmcc_face_observation WHERE resource_id = ? AND LENGTH(embedding_blob) = 2048 AND model = 'official:insightface'",
+                    array('i', $resH),
+                    0
+                ) === 2,
+            'sync limit inserted exactly the first two official rows with normalised blobs, got '
+                . var_export($syncRefs1, true)
+        );
+
+        // Rerun with same limit fills only the remaining row.
+        $sync2 = \Hmcc\People\FaceObservationSync::run(2, false, false, array($resH));
+        test_assert(
+            (int) $sync2['existing'] === 2
+                && (int) $sync2['to_insert'] === 1
+                && (int) $sync2['inserted'] === 1
+                && (int) $sync2['limited_out'] === 0,
+            'sync rerun should be idempotent and only fill remaining rows, got ' . var_export($sync2, true)
+        );
+        $sync3 = \Hmcc\People\FaceObservationSync::run(2, false, false, array($resH));
+        test_assert(
+            (int) $sync3['existing'] === 3
+                && (int) $sync3['to_insert'] === 0
+                && (int) $sync3['inserted'] === 0
+                && (int) $sync3['limited_out'] === 0
+                && (int) ps_value(
+                    "SELECT COUNT(*) AS `value` FROM hmcc_face_observation WHERE resource_id = ? AND source = 'resource_face'",
+                    array('i', $resH),
+                    0
+                ) === 3,
+            'sync rerun after completion must insert nothing, got ' . var_export($sync3, true)
+        );
+
         // --- asset face_observations summary -------------------------------
         $asset = \Hmcc\Library::asset($resA);
         test_assert(
@@ -919,6 +1260,32 @@ function test_peopleservice()
         imagejpeg($img, $previewPath, 85);
         imagedestroy($img);
         $fixtures['preview_files'][] = $previewPath;
+
+        // Library-capable readable viewer (no people/review/manage
+        // capability) can fetch crops for readable assets, matching
+        // Library::asset's crop_url contract.
+        setup_user(get_user($viewerUser));
+        $GLOBALS['get_resource_data_cache'] = array();
+        $GLOBALS['resource_access_cache'] = array();
+        $viewerCrop = \Hmcc\People\PeopleService::faceCrop($obsA1);
+        test_assert(
+            is_array($viewerCrop)
+                && ($viewerCrop['mime'] ?? '') === 'image/jpeg'
+                && is_string($viewerCrop['bytes'] ?? null)
+                && strlen($viewerCrop['bytes']) > 100,
+            'readable library viewer should fetch face crop without extra capability, got '
+                . var_export(is_array($viewerCrop) ? array_diff_key($viewerCrop, array('bytes' => true)) : $viewerCrop, true)
+        );
+        $viewerCropApi = \Hmcc\Api::handle('people.face_crop', array('observation_id' => $obsA1));
+        test_assert(
+            is_array($viewerCropApi)
+                && ($viewerCropApi['ok'] ?? null) === true
+                && str_starts_with((string) ($viewerCropApi['data']['data_url'] ?? ''), 'data:image/jpeg;base64,'),
+            'readable viewer people.face_crop API should succeed, got ' . var_export($viewerCropApi, true)
+        );
+        setup_user(get_user($leadUser));
+        $GLOBALS['get_resource_data_cache'] = array();
+        $GLOBALS['resource_access_cache'] = array();
 
         $crop = \Hmcc\People\PeopleService::faceCrop($obsA1);
         test_assert(
@@ -1058,6 +1425,32 @@ function test_peopleservice()
         setup_user(get_user(1));
         // Restore config (person field) before cleaning field.
         hmcc_review_test_restore_config($configSnapshot);
+        $fixtureResourceIds = array_values(array_unique(array_filter(array_map('intval', $fixtures['resources'] ?? array()))));
+        if (!empty($fixtureResourceIds)) {
+            $resParams = ps_param_fill($fixtureResourceIds, 'i');
+            ps_query(
+                'UPDATE resource SET archive = 0 WHERE ref IN (' . ps_param_insert(count($fixtureResourceIds)) . ')',
+                $resParams
+            );
+            ps_query(
+                'DELETE FROM resource_custom_access WHERE resource IN (' . ps_param_insert(count($fixtureResourceIds)) . ')',
+                $resParams
+            );
+        }
+        $quarantineCollectionId = (int) ($fixtures['quarantine_collection_id'] ?? 0);
+        if ($quarantineCollectionId > 0) {
+            if (!empty($fixtures['quarantine_collection_created'])) {
+                hmcc_review_test_delete_collections(array($quarantineCollectionId));
+            } else {
+                $linkedResource = (int) ($fixtures['quarantine_linked_resource'] ?? 0);
+                if ($linkedResource > 0) {
+                    ps_query(
+                        'DELETE FROM collection_resource WHERE collection = ? AND resource = ?',
+                        array('i', $quarantineCollectionId, 'i', $linkedResource)
+                    );
+                }
+            }
+        }
         hmcc_review_test_delete_resources($fixtures['resources'] ?? array());
         foreach (($fixtures['preview_files'] ?? array()) as $previewFile) {
             if (is_string($previewFile) && is_file($previewFile)) {

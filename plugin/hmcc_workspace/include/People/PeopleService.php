@@ -65,45 +65,46 @@ class PeopleService
             array()
         );
 
-        $counts = array();
-        $countRows = ps_query(
-            "SELECT c.person_id,
-                    COUNT(DISTINCT m.observation_id) AS face_count,
-                    COUNT(DISTINCT m.resource_id) AS asset_count
-               FROM hmcc_face_cluster c
-               JOIN hmcc_face_cluster_member m ON m.cluster_id = c.id
-              WHERE c.status = 'confirmed' AND c.person_id IS NOT NULL
-              GROUP BY c.person_id",
-            array()
-        );
-        foreach ($countRows as $countRow) {
-            $counts[(int) $countRow['person_id']] = array(
-                'face_count' => (int) $countRow['face_count'],
-                'asset_count' => (int) $countRow['asset_count'],
-            );
-        }
-
-        $coverByPerson = array();
-        $coverRows = ps_query(
-            "SELECT c.person_id, m.observation_id
+        // Counts/covers only include resources readable by the current user
+        // (hidden _Review/_Quarantine, archived or ACL-denied resources are
+        // excluded before aggregation).
+        $memberRows = ps_query(
+            "SELECT c.person_id, m.observation_id, m.resource_id, m.is_reference
                FROM hmcc_face_cluster c
                JOIN hmcc_face_cluster_member m ON m.cluster_id = c.id
               WHERE c.status = 'confirmed' AND c.person_id IS NOT NULL
               ORDER BY c.person_id ASC, m.is_reference DESC, m.observation_id ASC",
             array()
         );
-        foreach ($coverRows as $coverRow) {
-            $pid = (int) $coverRow['person_id'];
+        $candidateResourceIds = array();
+        foreach ($memberRows as $memberRow) {
+            $candidateResourceIds[(int) $memberRow['resource_id']] = (int) $memberRow['resource_id'];
+        }
+        $readableResourceIds = Library::readableResourceIds(array_values($candidateResourceIds));
+        $readableSet = array_fill_keys($readableResourceIds, true);
+
+        $faceCounts = array();
+        $resourceSets = array();
+        $coverByPerson = array();
+        foreach ($memberRows as $memberRow) {
+            $pid = (int) $memberRow['person_id'];
+            $obsId = (int) $memberRow['observation_id'];
+            $resourceId = (int) $memberRow['resource_id'];
+            if (!isset($readableSet[$resourceId])) {
+                continue;
+            }
+            $faceCounts[$pid][$obsId] = true;
+            $resourceSets[$pid][$resourceId] = true;
             if (!isset($coverByPerson[$pid])) {
-                $coverByPerson[$pid] = (int) $coverRow['observation_id'];
+                $coverByPerson[$pid] = $obsId;
             }
         }
 
         $people = array();
         foreach ($rows as $row) {
             $id = (int) $row['id'];
-            $faceCount = (int) ($counts[$id]['face_count'] ?? 0);
-            $assetCount = (int) ($counts[$id]['asset_count'] ?? 0);
+            $faceCount = isset($faceCounts[$id]) ? count($faceCounts[$id]) : 0;
+            $assetCount = isset($resourceSets[$id]) ? count($resourceSets[$id]) : 0;
             $coverObs = $coverByPerson[$id] ?? null;
             $coverUrl = $coverObs !== null ? self::faceCropUrl($coverObs) : null;
             $people[] = array(
@@ -169,7 +170,9 @@ class PeopleService
         foreach ($memberRows as $memberRow) {
             $resourceIds[(int) $memberRow['resource_id']] = (int) $memberRow['resource_id'];
         }
-        $resourceInfo = self::resourceSummaries(array_values($resourceIds));
+        $readableIds = Library::readableResourceIds(array_values($resourceIds));
+        $readableSet = array_fill_keys($readableIds, true);
+        $resourceInfo = self::resourceSummaries($readableIds);
 
         $membersByCluster = array();
         $resourcesByCluster = array();
@@ -177,6 +180,11 @@ class PeopleService
             $clusterId = (int) $memberRow['cluster_id'];
             $obsId = (int) $memberRow['observation_id'];
             $resourceId = (int) $memberRow['resource_id'];
+            // Never surface members/metadata from unreadable, archived or
+            // hidden (_Review/_Quarantine) resources through People APIs.
+            if (!isset($readableSet[$resourceId])) {
+                continue;
+            }
             $info = $resourceInfo[$resourceId] ?? array('title' => '', 'thumb_url' => '', 'media_type' => '');
             $membersByCluster[$clusterId][] = array(
                 'id' => $obsId,
@@ -209,6 +217,10 @@ class PeopleService
         foreach ($clusterRows as $clusterRow) {
             $clusterId = (int) $clusterRow['id'];
             $members = $membersByCluster[$clusterId] ?? array();
+            if (count($members) === 0) {
+                // Cluster is composed entirely of unreadable/hidden resources.
+                continue;
+            }
             $resourceList = array_values($resourcesByCluster[$clusterId] ?? array());
             sort($resourceList, SORT_NUMERIC);
             $coverObs = null;
@@ -984,6 +996,9 @@ class PeopleService
         if ($resourceId <= 0) {
             return array();
         }
+        if (!Library::isResourceReadable($resourceId)) {
+            return array();
+        }
         $rows = ps_query(
             "SELECT o.id, o.resource_id, o.source, o.source_ref, o.frame_time_seconds,
                     o.bbox_json, o.det_score,
@@ -1035,10 +1050,10 @@ class PeopleService
      */
     public static function faceCrop(int $observationId): array
     {
+        // Same contract as Library::asset: any authenticated session that can
+        // read the observation's resource may fetch its crop (hidden
+        // _Review/_Quarantine or ACL-denied resources still fail 403).
         Events::requireAuthenticated();
-        if (!(Auth::can('hmcc_people_manage') || Auth::can('hmcc_review') || Auth::can('hmcc_manage_events'))) {
-            Api::error('forbidden', 'You do not have permission to view face crops', 403);
-        }
         if ($observationId <= 0) {
             Api::error('invalid_observation_id', 'observation_id must be a positive integer', 400);
         }

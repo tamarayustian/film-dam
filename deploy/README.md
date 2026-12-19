@@ -59,8 +59,8 @@ docker exec -w /var/www/resourcespace resourcespace11 php /tmp/sync_face_observa
 ```
 
 Output is a single line:
-`sync_face_observations: <time> core_rows=... scanned=... existing=... to_insert=... inserted=... skipped_invalid=... skipped_inactive_or_rejected=... enqueued_cluster=0|1 dry_run=0|1`.
-Options: `--dry-run`, `--no-enqueue`, `--limit=N`. Environment overrides:
+`sync_face_observations: <time> core_rows=... scanned=... existing=... to_insert=... inserted=... skipped_invalid=... skipped_inactive_or_rejected=... limited_out=... enqueued_cluster=0|1 dry_run=0|1`.
+Options: `--dry-run`, `--no-enqueue`, `--limit=N` (caps `to_insert`/`inserted` to N rows per run and reports remaining valid rows as `limited_out`; idempotent on already-mirrored `source_ref`). Environment overrides:
 `HMCC_RS_ROOT` (docroot) and `HMCC_SYNC_USER` (admin user ref; defaults to the
 first admin-group user). On production, run after deployment (and after the
 official faces plugin has detected existing faces); an optional weekly cron

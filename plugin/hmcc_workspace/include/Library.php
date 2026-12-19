@@ -362,14 +362,89 @@ class Library
         if (!is_array($resourceData) || empty($resourceData)) {
             Api::error('not_found', 'Resource not found', 404);
         }
-        if (self::isHiddenResource($ref)) {
-            Api::error('forbidden', 'You do not have access to this resource', 403);
-        }
-        $access = (int) get_resource_access($ref);
-        if (self::isAccessDenied($access)) {
+        if (!self::isResourceReadable($ref)) {
             Api::error('forbidden', 'You do not have access to this resource', 403);
         }
         return $resourceData;
+    }
+
+    /**
+     * Shared readability check for People/library endpoints: resource must
+     * exist, be active (not archived), not live in a hidden collection
+     * (_Review/_Quarantine or configured hidden collections) and pass core
+     * get_resource_access().
+     */
+    public static function isResourceReadable(int $ref): bool
+    {
+        if ($ref <= 0) {
+            return false;
+        }
+        return in_array($ref, self::readableResourceIds(array($ref)), true);
+    }
+
+    /**
+     * Batch-filter resource IDs through the same readability/hidden checks.
+     *
+     * @param array<int|string> $resourceIds
+     * @return list<int> readable IDs in input order
+     */
+    public static function readableResourceIds(array $resourceIds): array
+    {
+        $ids = array();
+        foreach ($resourceIds as $rawId) {
+            $id = (int) $rawId;
+            if ($id > 0 && !isset($ids[$id])) {
+                $ids[$id] = $id;
+            }
+        }
+        $ids = array_values($ids);
+        if (empty($ids)) {
+            return array();
+        }
+
+        $resourceData = get_resource_data_batch($ids);
+        $candidates = array();
+        foreach ($ids as $id) {
+            $data = $resourceData[$id] ?? null;
+            if (!is_array($data) || empty($data)) {
+                continue;
+            }
+            if ((int) ($data['archive'] ?? 0) !== 0) {
+                continue;
+            }
+            $candidates[] = $id;
+        }
+        if (empty($candidates)) {
+            return array();
+        }
+
+        $hidden = array();
+        $hiddenCollections = self::hiddenCollectionIds();
+        if (!empty($hiddenCollections)) {
+            $params = array_merge(ps_param_fill($candidates, 'i'), ps_param_fill($hiddenCollections, 'i'));
+            $hiddenRows = ps_query(
+                'SELECT DISTINCT resource FROM collection_resource WHERE resource IN ('
+                    . ps_param_insert(count($candidates)) . ') AND collection IN ('
+                    . ps_param_insert(count($hiddenCollections)) . ')',
+                $params
+            );
+            foreach ($hiddenRows as $hiddenRow) {
+                $hidden[(int) $hiddenRow['resource']] = true;
+            }
+        }
+
+        $readable = array();
+        foreach ($candidates as $id) {
+            if (isset($hidden[$id])) {
+                continue;
+            }
+            $access = (int) get_resource_access($id);
+            if (self::isAccessDenied($access)) {
+                continue;
+            }
+            $readable[] = $id;
+        }
+        return $readable;
     }
 
     private static function isAccessDenied(int $access): bool
