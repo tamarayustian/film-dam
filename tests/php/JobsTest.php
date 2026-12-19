@@ -157,6 +157,9 @@ function test_jobs()
             'created_at' => '2026-12-19 10:01:00',
             'updated_at' => '2026-12-19 10:01:00',
         ));
+        // Keep the fresh running fixture relative to DB NOW so it is never
+        // considered stale regardless of when the suite runs.
+        ps_query('UPDATE hmcc_job SET locked_at = NOW() WHERE id = ?', array('i', $jRunning));
         $jSucceeded = hmcc_jobs_test_insert(array(
             'type' => 'detect_faces_item',
             'payload_json' => '{"resource_id":202,"item_id":102}',
@@ -279,7 +282,7 @@ function test_jobs()
         }
         foreach (array(
             'id', 'type', 'status', 'dedupe_key', 'payload', 'payload_json', 'attempts',
-            'max_attempts', 'priority', 'available_at', 'locked_at', 'locked_by',
+            'max_attempts', 'priority', 'rerun_requested', 'available_at', 'locked_at', 'locked_by',
             'last_error', 'result_json', 'result', 'created_at', 'updated_at', 'finished_at',
         ) as $key) {
             test_assert(array_key_exists($key, $byId[$jFailed] ?? array()), "job item should include '$key'");
@@ -604,6 +607,38 @@ function test_jobs()
         test_assert(
             ($viewerCaps['jobs'] ?? null) === false,
             'bootstrap capabilities should expose jobs=false for non-admins'
+        );
+
+        // Stale running job retry: fresh running rejected above; once its
+        // locked_at is older than hmcc_job_stale_seconds it becomes retryable.
+        setup_user(get_user($jobAdmin));
+        hmcc_jobs_test_clear_caches();
+        ps_query(
+            "UPDATE hmcc_job
+                SET locked_at = DATE_SUB(NOW(), INTERVAL 1 HOUR), locked_by = 'stale-worker',
+                    attempts = 1, rerun_requested = 1
+              WHERE id = ?",
+            array('i', $jRunning)
+        );
+        $staleRetried = \Hmcc\Jobs::retry($jRunning, $jobAdmin);
+        $staleRow = hmcc_jobs_test_row($jRunning);
+        test_assert(
+            ($staleRetried['status'] ?? null) === 'queued'
+                && (int) ($staleRetried['attempts'] ?? -1) === 0
+                && $staleRetried['locked_at'] === null
+                && $staleRetried['locked_by'] === null
+                && (int) ($staleRetried['rerun_requested'] ?? -1) === 0
+                && ($staleRow['status'] ?? '') === 'queued'
+                && (int) $staleRow['rerun_requested'] === 0,
+            'stale running job should be retryable to queued with locks/attempts/rerun reset, got '
+                . var_export(array($staleRetried, $staleRow), true)
+        );
+        $staleAudit = hmcc_jobs_test_latest_audit();
+        test_assert(
+            is_array($staleAudit)
+                && ($staleAudit['details']['before']['status'] ?? null) === 'running'
+                && ($staleAudit['details']['after']['status'] ?? null) === 'queued',
+            'stale running retry should audit before/after status, got ' . var_export($staleAudit, true)
         );
     } finally {
         setup_user(get_user(1));

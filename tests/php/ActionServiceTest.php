@@ -700,6 +700,72 @@ function test_actionservice()
                 . var_export($manualTwoReject2, true)
         );
 
+        // --- manual remove/re-add clears suggestion ownership --------------
+        $sManualSync = hmcc_actions_test_insert_suggestion($res['M'], 'praying', 0.86, 'pending', 'manual-sync', 'v1');
+        setup_user(get_user($actionUser));
+        $manualSyncApprove = \Hmcc\Actions\ActionService::decide($sManualSync, 'approved', $actionUser);
+        $manualSyncNode = (int) ($manualSyncApprove['node_ref'] ?? 0);
+        test_assert(
+            $manualSyncApprove['status'] === 'approved'
+                && $manualSyncNode > 0
+                && (int) ($manualSyncApprove['node_owned'] ?? -1) === 1
+                && (int) hmcc_actions_test_suggestion($sManualSync)['node_owned'] === 1,
+            'approval creating the action node should own it before manual edit, got '
+                . var_export($manualSyncApprove, true)
+        );
+        setup_user(get_user(1));
+        $unchangedAuditBefore = hmcc_actions_test_audit_count('item.manual_metadata');
+        $unchangedAsset = \Hmcc\Library::updateMeta($res['M'], array('actions' => array('smiling', 'praying')));
+        test_assert(
+            in_array('praying', $unchangedAsset['actions'] ?? array(), true)
+                && (int) hmcc_actions_test_suggestion($sManualSync)['node_owned'] === 1
+                && hmcc_actions_test_audit_count('item.manual_metadata') === $unchangedAuditBefore,
+            'unchanged manual action list must not clear ownership or append audit'
+        );
+        $manualRemove = \Hmcc\Library::updateMeta($res['M'], array('actions' => array('smiling')));
+        $removeAudit = ps_query(
+            "SELECT * FROM hmcc_audit
+              WHERE action = 'item.manual_metadata' AND object_type = 'resource' AND object_id = ?
+              ORDER BY id DESC LIMIT 1",
+            array('i', $res['M'])
+        );
+        $removeDetails = count($removeAudit) === 1
+            ? json_decode((string) $removeAudit[0]['details_json'], true)
+            : null;
+        test_assert(
+            !in_array('praying', $manualRemove['actions'] ?? array(), true)
+                && !in_array($manualSyncNode, hmcc_actions_test_nodes($res['M'], $actionField), true)
+                && (int) hmcc_actions_test_suggestion($sManualSync)['node_owned'] === 0
+                && is_array($removeDetails)
+                && ($removeDetails['actions']['source'] ?? '') === 'manual'
+                && in_array('praying', $removeDetails['actions']['ownership_cleared_labels'] ?? array(), true)
+                && in_array('praying', $removeDetails['actions']['before'] ?? array(), true)
+                && !in_array('praying', $removeDetails['actions']['after'] ?? array(), true),
+            'manual action removal should clear suggestion ownership and audit as manual, got '
+                . var_export(array($manualRemove, $removeAudit, hmcc_actions_test_suggestion($sManualSync)), true)
+        );
+        $manualReAdd = \Hmcc\Library::updateMeta($res['M'], array('actions' => array('smiling', 'praying')));
+        test_assert(
+            in_array('praying', $manualReAdd['actions'] ?? array(), true)
+                && in_array($manualSyncNode, hmcc_actions_test_nodes($res['M'], $actionField), true)
+                && (int) hmcc_actions_test_suggestion($sManualSync)['node_owned'] === 0,
+            'manual action re-add should restore the node without claiming ownership, got '
+                . var_export($manualReAdd, true)
+        );
+        setup_user(get_user($actionUser));
+        hmcc_actions_test_clear_caches();
+        $manualSyncReject = \Hmcc\Actions\ActionService::decide($sManualSync, 'rejected', $actionUser);
+        test_assert(
+            $manualSyncReject['status'] === 'rejected'
+                && ($manualSyncReject['node_removed'] ?? true) === false
+                && ($manualSyncReject['node_kept'] ?? false) === true
+                && (int) hmcc_actions_test_suggestion($sManualSync)['node_owned'] === 0
+                && in_array($manualSyncNode, hmcc_actions_test_nodes($res['M'], $actionField), true)
+                && in_array($res['M'], hmcc_actions_test_search_refs($titles['M'], 'praying'), true),
+            'rejecting an approval after manual remove/re-add must preserve the manual node and search, got '
+                . var_export($manualSyncReject, true)
+        );
+
         // --- pending list fixtures -----------------------------------------
         $sL1s = hmcc_actions_test_insert_suggestion($res['L1'], 'smiling', 0.95, 'pending', 'list-model', 'v1', null, 'lots of smiles', 'run-l1s', null, null, '2026-12-19 11:00:01');
         $sL1p = hmcc_actions_test_insert_suggestion($res['L1'], 'praying', 0.40, 'pending', 'list-model', 'v1', null, 'hands folded', 'run-l1p', null, null, '2026-12-19 11:00:02');

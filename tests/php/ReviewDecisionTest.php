@@ -1537,7 +1537,8 @@ function test_reviewdecision()
         $GLOBALS['get_resource_data_cache'] = array();
         $GLOBALS['resource_access_cache'] = array();
         test_assert(
-            ($closeRaceDb['status'] ?? '') === 'analyzing'
+            ($closeRaceDb['status'] ?? '') === 'ready'
+                && ($closeRaceDb['analyzed_at'] ?? null) !== null
                 && ($closeRaceDb['upload_closed_at'] ?? null) !== null
                 && (int) ps_value('SELECT COUNT(*) AS `value` FROM hmcc_item WHERE batch_id = ?', array('i', $closeRaceBatchId), 0) === 0
                 && get_resource_data($closeRaceNextResourceId, true) === false
@@ -1545,7 +1546,48 @@ function test_reviewdecision()
                 && (int) ps_value('SELECT COUNT(*) AS `value` FROM resource', array(), 0) === $closeRaceCountsBefore['resource']
                 && (int) ps_value('SELECT COUNT(*) AS `value` FROM hmcc_item', array(), 0) === $closeRaceCountsBefore['item']
                 && (int) ps_value('SELECT COUNT(*) AS `value` FROM hmcc_job', array(), 0) === $closeRaceCountsBefore['job'],
-            'aborted close-race upload must leave the batch closed with no item/resource/job rows'
+            'aborted close-race upload must leave the batch closed ready with no item/resource/job rows, got '
+                . var_export($closeRaceDb, true)
+        );
+
+        // Batch lifecycle: closeBatch with completed analyses -> ready/analyzed_at;
+        // first human decision on a ready batch moves it to in_review.
+        setup_user(get_user($reviewerUser));
+        $lifecycleBatch = \Hmcc\Review\Events::createBatch($eventId, 'Lifecycle Card', $reviewerUser, 0);
+        $lifecycleBatchId = (int) ($lifecycleBatch['id'] ?? 0);
+        test_assert($lifecycleBatchId > 0, 'lifecycle batch should be created');
+        $lifecycleItem = \Hmcc\Review\Uploader::acceptFile(
+            $lifecycleBatchId,
+            $reviewerUser,
+            $jpegPath,
+            'Lifecycle 001.jpg',
+            $jpegSize
+        );
+        $fixtures['resources'][] = (int) ($lifecycleItem['resource_id'] ?? 0);
+        $lifecycleItemId = (int) ($lifecycleItem['id'] ?? 0);
+        $lifecycleRes = (int) ($lifecycleItem['resource_id'] ?? 0);
+        ps_query(
+            "UPDATE hmcc_item
+                SET captured_at = '2031-09-14 09:30:00', captured_at_raw = '2031:09:14 09:30:00',
+                    time_source = 'exif', analysis_state = 'ready', updated_at = NOW()
+              WHERE id = ?",
+            array('i', $lifecycleItemId)
+        );
+        $closedReady = \Hmcc\Review\Uploader::closeBatch($lifecycleBatchId, $reviewerUser);
+        test_assert(
+            ($closedReady['status'] ?? '') === 'ready'
+                && ($closedReady['upload_closed_at'] ?? null) !== null
+                && ($closedReady['analyzed_at'] ?? null) !== null,
+            'closeBatch with all analyses complete should set ready and analyzed_at, got '
+                . var_export($closedReady, true)
+        );
+        $lifecycleKeep = hmcc_decision_decide($lifecycleRes, 'keep', $reviewerUser);
+        $lifecycleBatchDb = ps_query('SELECT * FROM hmcc_batch WHERE id = ?', array('i', $lifecycleBatchId))[0] ?? array();
+        test_assert(
+            ($lifecycleKeep['review_state'] ?? '') === 'keep'
+                && ($lifecycleBatchDb['status'] ?? '') === 'in_review',
+            'decide on a ready batch should move batch status to in_review, got '
+                . var_export($lifecycleBatchDb, true)
         );
     } finally {
         if (class_exists('Hmcc\\Review\\Uploader')) {

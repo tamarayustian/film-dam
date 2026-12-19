@@ -412,6 +412,16 @@ function test_reviewevents()
             array('i', $otherEventId)
         );
         test_assert(count($cancelAudit) === 1, 'cancel should write audit row');
+        // Idempotent repeat cancel does not write another audit row.
+        $cancelledAgain = \Hmcc\Review\Events::cancel($otherEventId, $leadUser);
+        test_assert(
+            ($cancelledAgain['status'] ?? '') === 'cancelled'
+                && count(ps_query(
+                    "SELECT * FROM hmcc_audit WHERE object_type = 'event' AND object_id = ? AND action = 'event.cancel'",
+                    array('i', $otherEventId)
+                )) === 1,
+            'repeat cancel should be idempotent without duplicate audit'
+        );
         // A cancelled event cannot be closed.
         hmcc_review_test_expect_error(
             static function () use ($otherEventId, $leadUser): void {
@@ -440,6 +450,59 @@ function test_reviewevents()
                 \Hmcc\Review\Events::closeCards($finalEventId, $leadUser);
             },
             'closeCards finalized event',
+            409,
+            'invalid_state'
+        );
+
+        // Closed cards / terminal states reject createBatch; reopened/finalized
+        // reject cancel and closeCards while holding event-row locks.
+        hmcc_review_test_expect_error(
+            static function () use ($eventId, $leadUser): void {
+                \Hmcc\Review\Events::createBatch($eventId, 'After Close', $leadUser, 0);
+            },
+            'createBatch after cards closed',
+            409,
+            'cards_closed'
+        );
+        hmcc_review_test_expect_error(
+            static function () use ($finalEventId, $leadUser): void {
+                \Hmcc\Review\Events::createBatch($finalEventId, 'After Finalize', $leadUser, 0);
+            },
+            'createBatch finalized event',
+            409,
+            'invalid_state'
+        );
+        hmcc_review_test_expect_error(
+            static function () use ($otherEventId, $leadUser): void {
+                \Hmcc\Review\Events::createBatch($otherEventId, 'After Cancel', $leadUser, 0);
+            },
+            'createBatch cancelled event',
+            409,
+            'invalid_state'
+        );
+        $reopenedEvent = \Hmcc\Review\Events::create(
+            $leadUser,
+            date('Y-m-d', strtotime('2031-07-02')),
+            'Reopened Event ' . $token
+        );
+        $reopenedEventId = (int) ($reopenedEvent['id'] ?? 0);
+        ps_query(
+            "UPDATE hmcc_event SET status = 'reopened', reopen_count = 1, finalized_at = NOW(), finalized_by = ? WHERE id = ?",
+            array('i', $leadUser, 'i', $reopenedEventId)
+        );
+        hmcc_review_test_expect_error(
+            static function () use ($reopenedEventId, $leadUser): void {
+                \Hmcc\Review\Events::cancel($reopenedEventId, $leadUser);
+            },
+            'cancel reopened event',
+            409,
+            'not_cancellable'
+        );
+        hmcc_review_test_expect_error(
+            static function () use ($reopenedEventId, $leadUser): void {
+                \Hmcc\Review\Events::closeCards($reopenedEventId, $leadUser);
+            },
+            'closeCards reopened event',
             409,
             'invalid_state'
         );

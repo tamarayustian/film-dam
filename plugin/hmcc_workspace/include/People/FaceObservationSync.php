@@ -234,11 +234,13 @@ class FaceObservationSync
                     ps_query(
                         "INSERT INTO hmcc_job
                             (type, payload_json, dedupe_key, status, priority, attempts, max_attempts,
-                             available_at, created_at, updated_at)
-                         VALUES ('cluster_faces', ?, 'cluster_faces', 'queued', 50, 0, 3, NOW(), NOW(), NOW())
+                             rerun_requested, available_at, created_at, updated_at)
+                         VALUES ('cluster_faces', ?, 'cluster_faces', 'queued', 50, 0, 3, 0, NOW(), NOW(), NOW())
                          ON DUPLICATE KEY UPDATE
                             payload_json = VALUES(payload_json),
                             priority = VALUES(priority),
+                            rerun_requested = IF(status = 'running', 1,
+                                IF(status IN ('succeeded','failed','cancelled'), 0, rerun_requested)),
                             available_at = IF(status IN ('succeeded','failed','cancelled'), NOW(), available_at),
                             locked_at = IF(status IN ('succeeded','failed','cancelled'), NULL, locked_at),
                             locked_by = IF(status IN ('succeeded','failed','cancelled'), NULL, locked_by),

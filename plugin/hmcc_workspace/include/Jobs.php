@@ -31,7 +31,7 @@ class Jobs
 
     public const LIST_COLUMNS = 'id, type, payload_json, dedupe_key, status, priority, attempts,
         max_attempts, available_at, locked_at, locked_by, last_error, result_json,
-        created_at, updated_at, finished_at';
+        rerun_requested, created_at, updated_at, finished_at';
 
     /**
      * Paginated job list for job administrators.
@@ -124,8 +124,11 @@ class Jobs
     }
 
     /**
-     * Requeue a failed or cancelled job after an explicit admin decision.
-     * Returns the refreshed job row.
+     * Requeue a failed, cancelled or stale running job after an explicit admin
+     * decision. Running jobs are stale when locked_at is older than the
+     * configured hmcc_job_stale_seconds threshold (default 1800; <=0 falls
+     * back to 1800). Fresh running jobs are rejected with 409. Returns the
+     * refreshed job row.
      */
     public static function retry(int $jobId, int $userId): array
     {
@@ -135,10 +138,13 @@ class Jobs
         if ($jobId <= 0) {
             Api::error('not_found', 'Job not found', 404);
         }
+        $staleSeconds = self::staleSeconds();
 
-        return self::runInTransaction('hmcc_jobs_retry', function () use ($jobId, $actorId): array {
+        return self::runInTransaction('hmcc_jobs_retry', function () use ($jobId, $actorId, $staleSeconds): array {
             $rows = ps_query(
-                'SELECT ' . self::LIST_COLUMNS . ' FROM hmcc_job WHERE id = ? FOR UPDATE',
+                'SELECT ' . self::LIST_COLUMNS . ',
+                        TIMESTAMPDIFF(SECOND, locked_at, NOW()) AS locked_age_seconds
+                   FROM hmcc_job WHERE id = ? FOR UPDATE',
                 array('i', $jobId)
             );
             if (count($rows) === 0) {
@@ -146,10 +152,21 @@ class Jobs
             }
             $before = $rows[0];
             $previousStatus = (string) ($before['status'] ?? '');
-            if (!in_array($previousStatus, array('failed', 'cancelled'), true)) {
+            $retryable = in_array($previousStatus, array('failed', 'cancelled'), true);
+            if ($previousStatus === 'running') {
+                $lockedAge = $before['locked_age_seconds'] ?? null;
+                if (($before['locked_at'] ?? null) !== null
+                    && $lockedAge !== null
+                    && (int) $lockedAge >= $staleSeconds
+                ) {
+                    $retryable = true;
+                }
+            }
+            if (!$retryable) {
                 Api::error(
                     'invalid_state',
-                    'Only failed or cancelled jobs can be retried (current status: ' . $previousStatus . ')',
+                    'Only failed, cancelled or stale running jobs can be retried (current status: '
+                        . $previousStatus . ')',
                     409
                 );
             }
@@ -164,6 +181,7 @@ class Jobs
                         last_error = NULL,
                         result_json = NULL,
                         finished_at = NULL,
+                        rerun_requested = 0,
                         updated_at = NOW()
                   WHERE id = ?",
                 array('i', $jobId)
@@ -230,6 +248,12 @@ class Jobs
         return (int) ($GLOBALS['userref'] ?? 0);
     }
 
+    private static function staleSeconds(): int
+    {
+        $value = Library::configInt('hmcc_job_stale_seconds', 1800);
+        return $value > 0 ? $value : 1800;
+    }
+
     /**
      * Normalize one hmcc_job row for API/UI output.
      */
@@ -248,6 +272,7 @@ class Jobs
             'priority' => (int) ($row['priority'] ?? 0),
             'attempts' => (int) ($row['attempts'] ?? 0),
             'max_attempts' => (int) ($row['max_attempts'] ?? 0),
+            'rerun_requested' => (int) ($row['rerun_requested'] ?? 0),
             'available_at' => self::nullableString($row['available_at'] ?? null),
             'locked_at' => self::nullableString($row['locked_at'] ?? null),
             'locked_by' => self::nullableString($row['locked_by'] ?? null),

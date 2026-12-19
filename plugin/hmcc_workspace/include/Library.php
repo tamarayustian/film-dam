@@ -328,25 +328,136 @@ class Library
             }
         }
 
-        if ($newTitle !== null) {
-            $errors = array();
-            $saved = update_field($ref, $titleField, $newTitle, $errors);
-            if (!$saved) {
-                self::clearResourceCache($ref);
-                Api::error('invalid_title', self::firstError($errors, 'Title could not be saved'), 400);
-            }
-        }
+        $actorUserId = (int) ($GLOBALS['userref'] ?? 0);
 
-        if ($actionNodeIds !== null) {
-            self::applyNodeSet($ref, $actionField, $actionNodeIds, true);
-        }
-        if ($personMode === 'text' && $personNames !== null) {
-            self::applyTextPeople($ref, $personField, $personNames);
-        } elseif ($personNodeIds !== null) {
-            self::applyNodeSet($ref, $personField, $personNodeIds, false);
-        }
+        self::runInTransaction('hmcc_library_update_meta', function () use (
+            $ref,
+            $newTitle,
+            $titleField,
+            $actionNodeIds,
+            $actionField,
+            $personNodeIds,
+            $personNames,
+            $personMode,
+            $personField,
+            $actorUserId
+        ): void {
+            // Lock suggestions before the resource (same order as
+            // ActionService::decide: suggestion -> resource -> label) so
+            // ownership sync cannot deadlock with a concurrent suggestion
+            // approval/rejection.
+            if ($actionNodeIds !== null) {
+                ps_query(
+                    'SELECT id, label, node_owned FROM hmcc_action_suggestion
+                      WHERE resource_id = ? ORDER BY id ASC FOR UPDATE',
+                    array('i', $ref)
+                );
+            }
+            $resourceRows = ps_query('SELECT ref FROM resource WHERE ref = ? FOR UPDATE', array('i', $ref));
+            if (count($resourceRows) === 0) {
+                Api::error('not_found', 'Resource not found', 404);
+            }
+            self::clearResourceCache($ref);
+
+            $fieldsBefore = get_resource_field_data_batch(array($ref), true, false)[$ref] ?? array();
+            $titleBefore = $titleField > 0 ? self::fieldValue($fieldsBefore, $titleField) : '';
+            $peopleBefore = self::snapshotPeopleState($ref, $personField, $personMode, $fieldsBefore);
+            $actionsBefore = $actionNodeIds !== null
+                ? self::snapshotActionState($ref, $actionField)
+                : array('labels' => array(), 'nodes' => array(), 'label_nodes' => array());
+
+            if ($newTitle !== null) {
+                $errors = array();
+                $saved = update_field($ref, $titleField, $newTitle, $errors);
+                if (!$saved) {
+                    self::clearResourceCache($ref);
+                    Api::error('invalid_title', self::firstError($errors, 'Title could not be saved'), 400);
+                }
+            }
+
+            if ($actionNodeIds !== null) {
+                self::applyNodeSet($ref, $actionField, $actionNodeIds, true);
+            }
+            if ($personMode === 'text' && $personNames !== null) {
+                self::applyTextPeople($ref, $personField, $personNames);
+            } elseif ($personNodeIds !== null) {
+                self::applyNodeSet($ref, $personField, $personNodeIds, false);
+            }
+            self::clearResourceCache($ref);
+
+            $fieldsAfter = get_resource_field_data_batch(array($ref), true, false)[$ref] ?? array();
+            $titleAfter = $titleField > 0 ? self::fieldValue($fieldsAfter, $titleField) : '';
+            $peopleAfter = self::snapshotPeopleState($ref, $personField, $personMode, $fieldsAfter);
+            $actionsAfter = $actionNodeIds !== null
+                ? self::snapshotActionState($ref, $actionField)
+                : array('labels' => array(), 'nodes' => array(), 'label_nodes' => array());
+
+            $clearedOwnershipLabels = array();
+            if ($actionNodeIds !== null) {
+                $clearedOwnershipLabels = self::changedActionLabels(
+                    $actionsBefore['label_nodes'],
+                    $actionsAfter['label_nodes']
+                );
+                if (!empty($clearedOwnershipLabels)) {
+                    // Manual add/remove changes membership for these labels, so
+                    // any approved suggestion ownership for them is cleared:
+                    // a later reject/reset must never remove the manual tag.
+                    ps_query(
+                        'UPDATE hmcc_action_suggestion SET node_owned = 0
+                          WHERE resource_id = ? AND label IN (' . ps_param_insert(count($clearedOwnershipLabels)) . ')',
+                        array_merge(array('i', $ref), ps_param_fill($clearedOwnershipLabels, 's'))
+                    );
+                }
+            }
+
+            $changedFields = array();
+            if ($newTitle !== null && $titleBefore !== $titleAfter) {
+                $changedFields[] = 'title';
+            }
+            if ($personMode !== null && $personField > 0
+                && ($peopleBefore['names'] !== $peopleAfter['names']
+                    || $peopleBefore['nodes'] !== $peopleAfter['nodes'])
+            ) {
+                $changedFields[] = 'people';
+            }
+            if ($actionNodeIds !== null && ($actionsBefore['nodes'] !== $actionsAfter['nodes']
+                || $actionsBefore['labels'] !== $actionsAfter['labels'])
+            ) {
+                $changedFields[] = 'actions';
+            }
+            if (!empty($changedFields)) {
+                $details = array(
+                    'resource_id' => $ref,
+                    'source' => 'manual',
+                    'changed_fields' => $changedFields,
+                );
+                if (in_array('title', $changedFields, true)) {
+                    $details['title'] = array('before' => $titleBefore, 'after' => $titleAfter);
+                }
+                if (in_array('people', $changedFields, true)) {
+                    $details['people'] = array(
+                        'before' => $peopleBefore['names'],
+                        'after' => $peopleAfter['names'],
+                        'before_nodes' => $peopleBefore['nodes'],
+                        'after_nodes' => $peopleAfter['nodes'],
+                    );
+                }
+                if (in_array('actions', $changedFields, true)) {
+                    $details['actions'] = array(
+                        'before' => $actionsBefore['labels'],
+                        'after' => $actionsAfter['labels'],
+                        'before_nodes' => $actionsBefore['nodes'],
+                        'after_nodes' => $actionsAfter['nodes'],
+                        'source' => 'manual',
+                        'ownership_cleared_labels' => $clearedOwnershipLabels,
+                    );
+                }
+                self::appendManualMetadataAudit($actorUserId, $ref, $details);
+            }
+        });
 
         self::clearResourceCache($ref);
+        clear_query_cache('schema');
         return self::asset($ref);
     }
 
@@ -1164,21 +1275,9 @@ class Library
             return;
         }
 
-        if ($fixedList) {
-            if (empty($wanted)) {
-                if (!empty($currentIds)) {
-                    delete_resource_nodes($ref, $currentIds);
-                }
-                return;
-            }
-            $errors = array();
-            $saved = update_field($ref, $field, implode(',', $wanted), $errors, true, true);
-            if (!$saved) {
-                Api::error('update_failed', self::firstError($errors, 'Field update failed'), 400);
-            }
-            return;
-        }
-
+        // Apply the exact node set explicitly. Core update_field with node
+        // IDs (nodevalues=true) in ResourceSpace 11 does not remove deselected
+        // fixed-list nodes, so manual action removal must diff/remove/add here.
         $toRemove = array_values(array_diff($currentIds, $wanted));
         $toAdd = array_values(array_diff($wanted, $currentIds));
         if (!empty($toRemove)) {
@@ -1200,6 +1299,163 @@ class Library
             }
         }
         return $fallback;
+    }
+
+    /**
+     * Snapshot people names/nodes for audit and change detection.
+     *
+     * @return array{names:list<string>,nodes:list<int>}
+     */
+    private static function snapshotPeopleState(int $ref, int $field, ?string $mode, array $fields): array
+    {
+        if ($field <= 0 || $mode === null) {
+            return array('names' => array(), 'nodes' => array());
+        }
+        if ($mode === 'text') {
+            return array('names' => self::splitPersonNames(self::fieldValue($fields, $field)), 'nodes' => array());
+        }
+        $nodeIds = get_resource_nodes($ref, $field, false);
+        $nodes = array_values(array_unique(array_map('intval', is_array($nodeIds) ? $nodeIds : array())));
+        sort($nodes, SORT_NUMERIC);
+        $namesById = !empty($nodes)
+            ? self::nodeNames(array(array($field => $nodes)))
+            : array();
+        $names = array();
+        foreach ($nodes as $nodeId) {
+            if (isset($namesById[$nodeId]) && $namesById[$nodeId] !== '') {
+                $names[$namesById[$nodeId]] = $namesById[$nodeId];
+            }
+        }
+        $names = array_values($names);
+        sort($names, SORT_STRING);
+        return array('names' => $names, 'nodes' => $nodes);
+    }
+
+    /**
+     * Snapshot configured action labels/nodes for audit and ownership sync.
+     *
+     * @return array{labels:list<string>,nodes:list<int>,label_nodes:array<string,int>}
+     */
+    private static function snapshotActionState(int $ref, int $field): array
+    {
+        if ($field <= 0) {
+            return array('labels' => array(), 'nodes' => array(), 'label_nodes' => array());
+        }
+        $nodeIds = get_resource_nodes($ref, $field, false);
+        $nodes = array_values(array_unique(array_map('intval', is_array($nodeIds) ? $nodeIds : array())));
+        sort($nodes, SORT_NUMERIC);
+        $labelNodes = array();
+        foreach (self::actionNodeMap($field) as $label => $nodeId) {
+            if (in_array($nodeId, $nodes, true)) {
+                $labelNodes[$label] = $nodeId;
+            }
+        }
+        ksort($labelNodes, SORT_STRING);
+        $labels = array_keys($labelNodes);
+        sort($labels, SORT_STRING);
+        return array('labels' => $labels, 'nodes' => $nodes, 'label_nodes' => $labelNodes);
+    }
+
+    /**
+     * Labels whose action-field membership changed between two snapshots.
+     *
+     * @param array<string,int> $before
+     * @param array<string,int> $after
+     * @return list<string>
+     */
+    private static function changedActionLabels(array $before, array $after): array
+    {
+        $labels = array_unique(array_merge(array_keys($before), array_keys($after)));
+        $changed = array();
+        foreach ($labels as $label) {
+            $hadBefore = isset($before[$label]);
+            $hasAfter = isset($after[$label]);
+            if ($hadBefore !== $hasAfter) {
+                $changed[] = (string) $label;
+            }
+        }
+        sort($changed, SORT_STRING);
+        return array_values($changed);
+    }
+
+    private static function appendManualMetadataAudit(int $actorUserId, int $ref, array $details): int
+    {
+        $eventId = null;
+        $itemRows = ps_query(
+            'SELECT event_id FROM hmcc_item WHERE resource_id = ? ORDER BY id ASC LIMIT 1',
+            array('i', $ref)
+        );
+        if (count($itemRows) > 0 && ($itemRows[0]['event_id'] ?? null) !== null) {
+            $eventId = (int) $itemRows[0]['event_id'];
+        }
+        $eventSql = $eventId === null ? 'NULL' : (string) $eventId;
+        ps_query(
+            "INSERT INTO hmcc_audit (actor_user_id, action, object_type, object_id, event_id, details_json, created_at)
+             VALUES (?, 'item.manual_metadata', 'resource', ?, $eventSql, ?, NOW())",
+            array(
+                'i', $actorUserId,
+                'i', $ref,
+                's', json_encode($details, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+            )
+        );
+        return (int) sql_insert_id();
+    }
+
+    /**
+     * Run $callback in a DB transaction (same pattern as the other services).
+     *
+     * @template T
+     * @param callable():T $callback
+     * @return T
+     */
+    private static function runInTransaction(string $name, callable $callback)
+    {
+        $useCoreTransactions = !empty($GLOBALS['use_db_transaction']) && function_exists('db_begin_transaction');
+        $previousFlag = $GLOBALS['sql_transaction_in_progress'] ?? null;
+        $previousUseError = $GLOBALS['use_error_exception'] ?? false;
+        $GLOBALS['use_error_exception'] = true;
+
+        if ($useCoreTransactions) {
+            if (!db_begin_transaction($name)) {
+                $GLOBALS['use_error_exception'] = $previousUseError;
+                Api::error('transaction_failed', 'Could not start a database transaction', 500);
+            }
+        } else {
+            $GLOBALS['sql_transaction_in_progress'] = true;
+            ps_query('START TRANSACTION', array(), '', -1, false, 0);
+        }
+
+        try {
+            $result = $callback();
+            if ($useCoreTransactions) {
+                if (!db_end_transaction($name)) {
+                    Api::error('transaction_failed', 'Could not commit the database transaction', 500);
+                }
+            } else {
+                ps_query('COMMIT', array(), '', -1, false, 0);
+            }
+            return $result;
+        } catch (\Throwable $e) {
+            try {
+                if ($useCoreTransactions) {
+                    db_rollback_transaction($name);
+                } else {
+                    ps_query('ROLLBACK', array(), '', -1, false, 0);
+                }
+            } catch (\Throwable $ignore) {
+                // Preserve the original failure.
+            }
+            throw $e;
+        } finally {
+            $GLOBALS['use_error_exception'] = $previousUseError;
+            if (!$useCoreTransactions) {
+                if ($previousFlag === null) {
+                    unset($GLOBALS['sql_transaction_in_progress']);
+                } else {
+                    $GLOBALS['sql_transaction_in_progress'] = $previousFlag;
+                }
+            }
+        }
     }
 
     private static function clearResourceCache(int $ref): void

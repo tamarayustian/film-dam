@@ -233,7 +233,7 @@ class ActionRun
                 $payloadJson = json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
                 $dedupe = self::JOB_TYPE . ':' . $rid;
                 $existingRows = ps_query(
-                    'SELECT id, status FROM hmcc_job WHERE dedupe_key = ? FOR UPDATE',
+                    'SELECT id, status, rerun_requested FROM hmcc_job WHERE dedupe_key = ? FOR UPDATE',
                     array('s', $dedupe)
                 );
                 if (count($existingRows) === 0) {
@@ -246,8 +246,8 @@ class ActionRun
                     ps_query(
                         "INSERT INTO hmcc_job
                             (type, payload_json, dedupe_key, status, priority, attempts, max_attempts,
-                             available_at, created_at, updated_at)
-                         VALUES (?, ?, ?, 'queued', ?, 0, ?, NOW(), NOW(), NOW())",
+                             rerun_requested, available_at, created_at, updated_at)
+                         VALUES (?, ?, ?, 'queued', ?, 0, ?, 0, NOW(), NOW(), NOW())",
                         array(
                             's', self::JOB_TYPE,
                             's', (string) $payloadJson,
@@ -263,7 +263,26 @@ class ActionRun
                 }
                 $jobRow = $existingRows[0];
                 $status = (string) ($jobRow['status'] ?? '');
-                if (in_array($status, array('queued', 'running'), true)) {
+                if ($status === 'running') {
+                    // A rerun requested while the current execution is in
+                    // flight updates payload/priority but preserves the running
+                    // lock/attempts and flags rerun_requested for the worker.
+                    ps_query(
+                        'UPDATE hmcc_job
+                            SET type = ?, payload_json = ?, priority = ?, rerun_requested = 1, updated_at = NOW()
+                          WHERE id = ?',
+                        array(
+                            's', self::JOB_TYPE,
+                            's', (string) $payloadJson,
+                            'i', self::JOB_PRIORITY,
+                            'i', (int) $jobRow['id'],
+                        )
+                    );
+                    $existing++;
+                    $jobActions[$rid] = 'existing';
+                    continue;
+                }
+                if ($status === 'queued') {
                     $existing++;
                     $jobActions[$rid] = 'existing';
                     continue;
@@ -279,7 +298,7 @@ class ActionRun
                         SET type = ?, payload_json = ?, status = 'queued', priority = ?,
                             attempts = 0, max_attempts = ?, available_at = NOW(),
                             locked_at = NULL, locked_by = NULL, last_error = NULL,
-                            result_json = NULL, finished_at = NULL, updated_at = NOW()
+                            result_json = NULL, finished_at = NULL, rerun_requested = 0, updated_at = NOW()
                       WHERE id = ?",
                     array(
                         's', self::JOB_TYPE,

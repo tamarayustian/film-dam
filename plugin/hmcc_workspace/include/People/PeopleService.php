@@ -278,8 +278,45 @@ class PeopleService
             Api::error('invalid_existing_person_id', 'existing_person_id must be a positive integer', 400);
         }
 
-        return self::runInTransaction(function () use ($clusterId, $displayName, $existingPersonId, $userId, $field, $mode): array {
-            $cluster = self::requireClusterRow($clusterId);
+        $preCluster = self::findCluster($clusterId);
+        if ($preCluster === null) {
+            Api::error('not_found', 'Cluster not found', 404);
+        }
+        $preStatus = (string) ($preCluster['status'] ?? '');
+        $prePersonId = $preCluster['person_id'] === null ? null : (int) $preCluster['person_id'];
+
+        return self::runInTransaction(function () use (
+            $clusterId,
+            $displayName,
+            $existingPersonId,
+            $userId,
+            $field,
+            $mode,
+            $preCluster,
+            $preStatus,
+            $prePersonId
+        ): array {
+            // Lock persons before clusters (deterministic order with merge,
+            // split and rename). New-person creation locks all active people
+            // so concurrent confirms cannot create duplicate active names.
+            $lockedPerson = null;
+            if ($preStatus === 'confirmed') {
+                if ($prePersonId !== null && $prePersonId > 0) {
+                    $lockedPerson = self::lockPerson($prePersonId, false);
+                }
+            } elseif ($existingPersonId !== null) {
+                $lockedPerson = self::lockPerson($existingPersonId, false);
+            } else {
+                self::lockAllActivePeople();
+            }
+            $cluster = self::lockCluster($clusterId);
+
+            // Revalidate the pre-read cluster state after acquiring locks.
+            $lockedStatus = (string) ($cluster['status'] ?? '');
+            $lockedPersonId = $cluster['person_id'] === null ? null : (int) $cluster['person_id'];
+            if ($preStatus !== $lockedStatus || $prePersonId !== $lockedPersonId) {
+                Api::error('conflict', 'Cluster changed concurrently; refresh and try again', 409);
+            }
 
             // Existing confirmed cluster: idempotent for the same person,
             // conflict for anything else.
@@ -290,7 +327,11 @@ class PeopleService
                 }
                 if ($existingPersonId === null) {
                     $name = self::normalizeName($displayName, $mode);
-                    $person = $confirmedPersonId > 0 ? self::findPerson($confirmedPersonId) : null;
+                    $person = $confirmedPersonId > 0
+                        ? ($lockedPerson !== null && (int) $lockedPerson['id'] === $confirmedPersonId
+                            ? $lockedPerson
+                            : self::lockPerson($confirmedPersonId, false))
+                        : null;
                     if ($person === null || $name !== (string) $person['display_name']) {
                         Api::error('cluster_already_confirmed', 'Cluster is already confirmed to a different person', 409);
                     }
@@ -302,7 +343,9 @@ class PeopleService
             }
 
             if ($existingPersonId !== null) {
-                $person = self::findPerson($existingPersonId);
+                $person = $lockedPerson !== null && (int) $lockedPerson['id'] === $existingPersonId
+                    ? $lockedPerson
+                    : self::lockPerson($existingPersonId, false);
                 if ($person === null) {
                     Api::error('person_not_found', 'Person not found', 404);
                 }
@@ -324,7 +367,7 @@ class PeopleService
                 $personId = (int) $person['id'];
                 $personName = (string) $person['display_name'];
                 $nodeRef = $mode === 'nodes' ? self::ensureNodeForPerson($field, $person) : null;
-                $person = self::findPerson($personId);
+                $person = self::lockPerson($personId, false);
                 if ($person === null) {
                     Api::error('person_not_found', 'Person not found', 404);
                 }
@@ -333,7 +376,7 @@ class PeopleService
                 $personName = self::normalizeName($displayName, $mode);
                 $duplicate = ps_query(
                     "SELECT id FROM hmcc_person
-                      WHERE status = 'active' AND LOWER(display_name) = LOWER(?) LIMIT 1",
+                      WHERE status = 'active' AND LOWER(display_name) = LOWER(?) FOR UPDATE",
                     array('s', $personName)
                 );
                 if (count($duplicate) > 0) {
@@ -367,7 +410,7 @@ class PeopleService
             }
 
             $writeback = self::writePersonToCluster($cluster, $person, $field, $mode, $nodeRef, $userId, $auditAction);
-            $freshCluster = self::requireClusterRow($clusterId);
+            $freshCluster = self::lockCluster($clusterId);
             self::refreshResources($writeback['resources']);
 
             return array_merge(self::confirmationResult($freshCluster, false), array(
@@ -411,26 +454,42 @@ class PeopleService
         $mode = self::requirePersonFieldMode($field);
 
         return self::runInTransaction(function () use ($sourcePersonId, $targetPersonId, $userId, $field, $mode): array {
-            $source = self::findPerson($sourcePersonId);
+            // Deterministic person locking order (ascending id) before clusters.
+            $personRows = ps_query(
+                'SELECT * FROM hmcc_person WHERE id IN (?, ?) ORDER BY id ASC FOR UPDATE',
+                array('i', $sourcePersonId, 'i', $targetPersonId)
+            );
+            $personsById = array();
+            foreach ($personRows as $personRow) {
+                $personsById[(int) $personRow['id']] = $personRow;
+            }
+            $source = $personsById[$sourcePersonId] ?? null;
             if ($source === null) {
                 Api::error('person_not_found', 'Source person not found', 404);
             }
-            $target = self::findPerson($targetPersonId);
+            $target = $personsById[$targetPersonId] ?? null;
             if ($target === null) {
                 Api::error('person_not_found', 'Target person not found', 404);
             }
             if ($source['status'] !== 'active' || $target['status'] !== 'active') {
                 Api::error('person_not_active', 'Both people must be active to merge', 409);
             }
+            // Lock clusters whose ownership/suggestion links will be moved.
+            ps_query(
+                'SELECT id FROM hmcc_face_cluster
+                  WHERE person_id = ? OR suggested_person_id = ?
+                  ORDER BY id ASC FOR UPDATE',
+                array('i', $sourcePersonId, 'i', $sourcePersonId)
+            );
 
             $sourceName = (string) $source['display_name'];
             $targetName = (string) $target['display_name'];
             $sourceNode = $source['node_ref'] === null ? 0 : (int) $source['node_ref'];
             $targetNode = $target['node_ref'] === null ? 0 : (int) $target['node_ref'];
             if ($mode === 'nodes') {
-                $target = self::findPerson($targetPersonId);
+                $target = self::lockPerson($targetPersonId) ?? $target;
                 $targetNode = self::ensureNodeForPerson($field, $target);
-                $target = self::findPerson($targetPersonId);
+                $target = self::lockPerson($targetPersonId) ?? $target;
                 if ($sourceNode > 0 && $sourceNode === $targetNode) {
                     Api::error('duplicate_person', 'Source and target already share a node', 409);
                 }
@@ -601,8 +660,25 @@ class PeopleService
         $field = self::personField();
         $mode = self::requirePersonFieldMode($field);
 
-        return self::runInTransaction(function () use ($clusterId, $normalizedIds, $userId, $field, $mode): array {
-            $cluster = self::requireClusterRow($clusterId);
+        $preCluster = self::findCluster($clusterId);
+        if ($preCluster === null) {
+            Api::error('not_found', 'Cluster not found', 404);
+        }
+        $preStatus = (string) ($preCluster['status'] ?? '');
+        $prePersonId = $preCluster['person_id'] === null ? null : (int) $preCluster['person_id'];
+
+        return self::runInTransaction(function () use ($clusterId, $normalizedIds, $userId, $field, $mode, $preCluster, $preStatus, $prePersonId): array {
+            // Lock person before cluster/members for deterministic ordering.
+            $lockedOldPerson = null;
+            if ($preStatus === 'confirmed' && $prePersonId !== null && $prePersonId > 0) {
+                $lockedOldPerson = self::lockPerson($prePersonId, false);
+            }
+            $cluster = self::lockCluster($clusterId);
+            $lockedStatus = (string) ($cluster['status'] ?? '');
+            $lockedPersonId = $cluster['person_id'] === null ? null : (int) $cluster['person_id'];
+            if ($preStatus !== $lockedStatus || $prePersonId !== $lockedPersonId) {
+                Api::error('conflict', 'Cluster changed concurrently; refresh and try again', 409);
+            }
             if ($cluster['status'] === 'ignored') {
                 Api::error('cluster_ignored', 'Ignored clusters cannot be split', 409);
             }
@@ -616,7 +692,8 @@ class PeopleService
                    FROM hmcc_face_cluster_member m
                    JOIN hmcc_face_observation o ON o.id = m.observation_id
                   WHERE m.cluster_id = ?
-                  ORDER BY m.observation_id ASC',
+                  ORDER BY m.observation_id ASC
+                  FOR UPDATE',
                 array('i', $clusterId)
             );
             $membersById = array();
@@ -633,7 +710,9 @@ class PeopleService
             $oldPerson = null;
             if ($isConfirmed) {
                 $oldPersonId = (int) ($cluster['person_id'] ?? 0);
-                $oldPerson = $oldPersonId > 0 ? self::findPerson($oldPersonId) : null;
+                $oldPerson = ($lockedOldPerson !== null && (int) $lockedOldPerson['id'] === $oldPersonId)
+                    ? $lockedOldPerson
+                    : ($oldPersonId > 0 ? self::lockPerson($oldPersonId, false) : null);
                 if ($oldPerson === null) {
                     Api::error('person_not_found', 'Confirmed cluster person was not found', 409);
                 }
@@ -826,11 +905,24 @@ class PeopleService
         $mode = self::requirePersonFieldMode($field);
 
         return self::runInTransaction(function () use ($personId, $displayName, $userId, $field, $mode): array {
-            $person = self::findPerson($personId);
-            if ($person === null) {
-                Api::error('person_not_found', 'Person not found', 404);
+            // Serialize active-person mutations in ascending id order; this
+            // also prevents concurrent renames creating duplicate active names.
+            $activeRows = ps_query(
+                "SELECT * FROM hmcc_person WHERE status = 'active' ORDER BY id ASC FOR UPDATE",
+                array()
+            );
+            $person = null;
+            foreach ($activeRows as $activeRow) {
+                if ((int) $activeRow['id'] === $personId) {
+                    $person = $activeRow;
+                    break;
+                }
             }
-            if ($person['status'] !== 'active') {
+            if ($person === null) {
+                $rawPerson = self::lockPerson($personId, false);
+                if ($rawPerson === null) {
+                    Api::error('person_not_found', 'Person not found', 404);
+                }
                 Api::error('person_not_active', 'Only active people can be renamed', 409);
             }
             $newName = self::normalizeName($displayName, $mode);
@@ -847,7 +939,8 @@ class PeopleService
 
             $duplicate = ps_query(
                 "SELECT id FROM hmcc_person
-                  WHERE status = 'active' AND id <> ? AND LOWER(display_name) = LOWER(?) LIMIT 1",
+                  WHERE status = 'active' AND id <> ? AND LOWER(display_name) = LOWER(?)
+                  FOR UPDATE",
                 array('i', $personId, 's', $newName)
             );
             if (count($duplicate) > 0) {
@@ -932,7 +1025,7 @@ class PeopleService
         Events::requireActor($userId, 'hmcc_people_manage');
 
         return self::runInTransaction(function () use ($clusterId, $userId): array {
-            $cluster = self::requireClusterRow($clusterId);
+            $cluster = self::lockCluster($clusterId);
             if ($cluster['status'] === 'ignored') {
                 return array(
                     'cluster' => self::presentCluster($cluster),
@@ -944,18 +1037,27 @@ class PeopleService
             if ($cluster['status'] !== 'candidate') {
                 Api::error('cluster_confirmed', 'Confirmed clusters cannot be ignored', 409);
             }
-            $memberIds = array_map(
-                'intval',
-                ps_array('SELECT observation_id AS value FROM hmcc_face_cluster_member WHERE cluster_id = ? ORDER BY observation_id', array('i', $clusterId))
-            );
-            $resources = array_map(
-                'intval',
-                ps_array('SELECT DISTINCT resource_id AS value FROM hmcc_face_cluster_member WHERE cluster_id = ? ORDER BY resource_id', array('i', $clusterId))
-            );
-            ps_query(
-                "UPDATE hmcc_face_cluster SET status = 'ignored', updated_at = NOW() WHERE id = ?",
+            $memberRows = ps_query(
+                'SELECT observation_id, resource_id FROM hmcc_face_cluster_member
+                  WHERE cluster_id = ? ORDER BY observation_id ASC FOR UPDATE',
                 array('i', $clusterId)
             );
+            $memberIds = array();
+            $resourceSet = array();
+            foreach ($memberRows as $memberRow) {
+                $memberIds[] = (int) $memberRow['observation_id'];
+                $resourceSet[(int) $memberRow['resource_id']] = (int) $memberRow['resource_id'];
+            }
+            $resources = array_values($resourceSet);
+            sort($resources, SORT_NUMERIC);
+            ps_query(
+                "UPDATE hmcc_face_cluster SET status = 'ignored', updated_at = NOW()
+                  WHERE id = ? AND status = 'candidate'",
+                array('i', $clusterId)
+            );
+            if (sql_affected_rows() !== 1) {
+                Api::error('conflict', 'Cluster changed concurrently; refresh and try again', 409);
+            }
             self::audit(
                 $userId,
                 'people.ignore_cluster',
@@ -1223,6 +1325,48 @@ class PeopleService
         return $cluster;
     }
 
+    private static function lockCluster(int $clusterId): array
+    {
+        if ($clusterId <= 0) {
+            Api::error('not_found', 'Cluster not found', 404);
+        }
+        $rows = ps_query('SELECT * FROM hmcc_face_cluster WHERE id = ? FOR UPDATE', array('i', $clusterId));
+        if (count($rows) === 0) {
+            Api::error('not_found', 'Cluster not found', 404);
+        }
+        return $rows[0];
+    }
+
+    private static function lockPerson(int $personId, bool $requireExists = true): ?array
+    {
+        if ($personId <= 0) {
+            if ($requireExists) {
+                Api::error('person_not_found', 'Person not found', 404);
+            }
+            return null;
+        }
+        $rows = ps_query('SELECT * FROM hmcc_person WHERE id = ? FOR UPDATE', array('i', $personId));
+        if (count($rows) === 0) {
+            if ($requireExists) {
+                Api::error('person_not_found', 'Person not found', 404);
+            }
+            return null;
+        }
+        return $rows[0];
+    }
+
+    /**
+     * Lock all active people rows in ascending id order, serializing new-person
+     * creation/rename duplicate checks deterministically.
+     */
+    private static function lockAllActivePeople(): void
+    {
+        ps_query(
+            "SELECT * FROM hmcc_person WHERE status = 'active' ORDER BY id ASC FOR UPDATE",
+            array()
+        );
+    }
+
     private static function findCluster(int $clusterId): ?array
     {
         $rows = ps_query('SELECT * FROM hmcc_face_cluster WHERE id = ?', array('i', $clusterId));
@@ -1278,14 +1422,20 @@ class PeopleService
     {
         $person = $cluster['person_id'] === null ? null : self::findPerson((int) $cluster['person_id']);
         $nodeRef = $person !== null && $person['node_ref'] !== null ? (int) $person['node_ref'] : null;
-        $resourceIds = array_map(
-            'intval',
-            ps_array('SELECT DISTINCT resource_id AS value FROM hmcc_face_cluster_member WHERE cluster_id = ? ORDER BY resource_id', array('i', (int) $cluster['id']))
+        $resourceIds = array();
+        $observationIds = array();
+        $memberRows = ps_query(
+            'SELECT resource_id, observation_id FROM hmcc_face_cluster_member
+              WHERE cluster_id = ? ORDER BY observation_id ASC FOR UPDATE',
+            array('i', (int) $cluster['id'])
         );
-        $observationIds = array_map(
-            'intval',
-            ps_array('SELECT observation_id AS value FROM hmcc_face_cluster_member WHERE cluster_id = ? ORDER BY observation_id', array('i', (int) $cluster['id']))
-        );
+        foreach ($memberRows as $memberRow) {
+            $resourceIds[(int) $memberRow['resource_id']] = true;
+            $observationIds[] = (int) $memberRow['observation_id'];
+        }
+        $resourceIds = array_keys($resourceIds);
+        sort($resourceIds, SORT_NUMERIC);
+        sort($observationIds, SORT_NUMERIC);
         return array(
             'person' => self::presentPerson($person),
             'cluster' => self::presentCluster($cluster),
@@ -1303,7 +1453,7 @@ class PeopleService
         $existing = (int) get_node_id($name, $field);
         if ($existing > 0) {
             $owners = ps_query(
-                'SELECT id, status FROM hmcc_person WHERE node_ref = ? LIMIT 1',
+                'SELECT id, status FROM hmcc_person WHERE node_ref = ? FOR UPDATE',
                 array('i', $existing)
             );
             if (count($owners) > 0) {
@@ -1372,7 +1522,8 @@ class PeopleService
                FROM hmcc_face_cluster_member m
                JOIN hmcc_face_observation o ON o.id = m.observation_id
               WHERE m.cluster_id = ?
-              ORDER BY m.observation_id ASC',
+              ORDER BY m.observation_id ASC
+              FOR UPDATE',
             array('i', $clusterId)
         );
         $resources = array();

@@ -34,6 +34,9 @@ class Quarantine
     /** @var callable|null Test-only hook run after post-delete cleanup and before audit inside the cleanup transaction. */
     private static $afterDeleteHook = null;
 
+    /** @var callable|null Test-only hook run after eligibility selection and before core deletion. */
+    private static $beforeCoreDeleteHook = null;
+
     public static function isInternalDelete(): bool
     {
         return self::$internalDelete;
@@ -46,6 +49,15 @@ class Quarantine
     public static function setAfterDeleteHook(?callable $hook): void
     {
         self::$afterDeleteHook = $hook;
+    }
+
+    /**
+     * Test-only hook (pass null to clear). Lets tests interleave a reopen/state
+     * change between purge selection and core delete to verify revalidation.
+     */
+    public static function setBeforeCoreDeleteHook(?callable $hook): void
+    {
+        self::$beforeCoreDeleteHook = $hook;
     }
 
     public static function purgeExpired(?string $now = null): int
@@ -113,8 +125,26 @@ class Quarantine
         $purged = 0;
         try {
             foreach ($rows as $row) {
+                $eventId = (int) ($row['event_id'] ?? 0);
+                if ($eventId <= 0) {
+                    continue;
+                }
+                // Serialize with Finalizer::reopen() per event: the named lock
+                // is held across revalidation, core delete and cleanup commit.
+                if (!Events::acquireEventReopenLock($eventId)) {
+                    error_log(
+                        'HMCC quarantine purge skipped item ' . (int) ($row['id'] ?? 0)
+                        . ': event ' . $eventId . ' is locked by another operation'
+                    );
+                    continue;
+                }
                 try {
                     $itemId = (int) $row['id'];
+                    $fresh = self::loadPurgeEligibleRow($itemId, $nowValue);
+                    if ($fresh === null) {
+                        continue;
+                    }
+                    $row = $fresh;
                     $resourceId = (int) $row['resource_id'];
                     $before = array(
                         'item_id' => $itemId,
@@ -135,6 +165,17 @@ class Quarantine
                     $before['resource_existed_before_purge'] = $resourceExisted;
                     $before['resource_title'] = $resourceExisted ? (string) ($resourceData['title'] ?? '') : null;
                     $before['file_extension'] = $resourceExisted ? (string) ($resourceData['file_extension'] ?? '') : null;
+
+                    if (self::$beforeCoreDeleteHook !== null) {
+                        $hook = self::$beforeCoreDeleteHook;
+                        $hook($row);
+                    }
+
+                    // Final state recheck immediately before irreversible core
+                    // deletion: never delete after reopen/cancel/manual change.
+                    if (self::loadPurgeEligibleRow($itemId, $nowValue) === null) {
+                        continue;
+                    }
 
                     if ($resourceExisted) {
                         $deleted = self::deleteResourcePermanently($resourceId);
@@ -164,6 +205,8 @@ class Quarantine
                         'HMCC quarantine purge post-delete step failed for item '
                         . (int) ($row['id'] ?? 0) . ': ' . $e->getMessage()
                     );
+                } finally {
+                    Events::releaseEventReopenLock($eventId);
                 }
             }
         } finally {
@@ -179,6 +222,44 @@ class Quarantine
         }
 
         return $purged;
+    }
+
+    /**
+     * Re-read one candidate item with event/batch state and verify it is still
+     * eligible for irreversible purge at $nowValue. Returns null otherwise.
+     */
+    private static function loadPurgeEligibleRow(int $itemId, string $nowValue): ?array
+    {
+        $rows = ps_query(
+            "SELECT i.*, b.card_label, b.status AS batch_status,
+                    e.display_name AS event_name, e.event_date, e.status AS event_status
+               FROM hmcc_item i
+               JOIN hmcc_event e ON e.id = i.event_id
+               JOIN hmcc_batch b ON b.id = i.batch_id
+              WHERE i.id = ?",
+            array('i', $itemId)
+        );
+        if (count($rows) === 0) {
+            return null;
+        }
+        $item = $rows[0];
+        if ((string) ($item['review_state'] ?? '') !== 'reject'
+            || ($item['quarantined_at'] ?? null) === null
+            || ($item['purge_after'] ?? null) === null
+        ) {
+            return null;
+        }
+        $purgeTs = strtotime((string) $item['purge_after']);
+        $nowTs = strtotime($nowValue);
+        if ($purgeTs === false || $nowTs === false || $purgeTs > $nowTs) {
+            return null;
+        }
+        if ((string) ($item['event_status'] ?? '') !== 'finalized'
+            || (string) ($item['batch_status'] ?? '') !== 'reviewed'
+        ) {
+            return null;
+        }
+        return $item;
     }
 
     /**

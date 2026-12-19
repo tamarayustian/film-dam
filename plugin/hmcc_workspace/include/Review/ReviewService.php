@@ -89,6 +89,13 @@ class ReviewService
                   JOIN hmcc_batch b ON b.id = i.batch_id
                  WHERE i.event_id = ?';
         $params = array('i', $eventId);
+        if (!$isLead) {
+            // Leads/admins manage quarantine; normal reviewers must never see
+            // rejected items after finalization/reopen moves them to _Quarantine.
+            // Pre-finalization rejections (quarantined_at IS NULL) stay visible
+            // to the assigned reviewer while the event is still open.
+            $sql .= ' AND i.quarantined_at IS NULL';
+        }
         if ($requestedBatchId !== null) {
             $sql .= ' AND i.batch_id = ?';
             $params[] = 'i';
@@ -112,14 +119,18 @@ class ReviewService
         $itemGroup = array(); // item_id => ['group_id'=>int, 'similarity'=>?float]
         if ($latestRunId > 0) {
             $memberRows = ps_query(
-                'SELECT g.id AS group_id, m.item_id, m.similarity_score
+                'SELECT g.id AS group_id, m.item_id, m.similarity_score, i.quarantined_at
                    FROM hmcc_duplicate_group g
                    JOIN hmcc_duplicate_member m ON m.group_id = g.id
+              LEFT JOIN hmcc_item i ON i.id = m.item_id
                   WHERE g.event_id = ? AND g.run_id = ?
                   ORDER BY g.id ASC, m.item_id ASC',
                 array('i', $eventId, 'i', $latestRunId)
             );
             foreach ($memberRows as $memberRow) {
+                if (!$isLead && ($memberRow['quarantined_at'] ?? null) !== null) {
+                    continue;
+                }
                 $gid = (int) $memberRow['group_id'];
                 $mid = (int) $memberRow['item_id'];
                 if (!isset($groupMembers[$gid])) {
@@ -146,13 +157,17 @@ class ReviewService
         }
         $allMemberIds = array_values(array_unique($allMemberIds));
         if (!empty($allMemberIds)) {
+            $peerSql = 'SELECT i.*, b.card_label AS card_label, b.status AS batch_status,
+                               b.reviewer_user_id AS batch_reviewer_user_id
+                          FROM hmcc_item i
+                     LEFT JOIN hmcc_batch b ON b.id = i.batch_id
+                         WHERE i.event_id = ?';
+            if (!$isLead) {
+                $peerSql .= ' AND i.quarantined_at IS NULL';
+            }
+            $peerSql .= ' AND i.id IN (' . ps_param_insert(count($allMemberIds)) . ')';
             $peerRows = ps_query(
-                'SELECT i.*, b.card_label AS card_label, b.status AS batch_status,
-                        b.reviewer_user_id AS batch_reviewer_user_id
-                   FROM hmcc_item i
-              LEFT JOIN hmcc_batch b ON b.id = i.batch_id
-                  WHERE i.event_id = ?
-                    AND i.id IN (' . ps_param_insert(count($allMemberIds)) . ')',
+                $peerSql,
                 array_merge(array('i', $eventId), ps_param_fill($allMemberIds, 'i'))
             );
             foreach ($peerRows as $peerRow) {
@@ -407,6 +422,7 @@ class ReviewService
                     'i', $itemId,
                 )
             );
+            self::moveReadyBatchToInReview($batchId, $batchStatus);
             $fresh = self::fetchJoinedItem($itemId);
             if ($fresh === null) {
                 Api::error('not_found', 'Item not found', 404);
@@ -493,6 +509,7 @@ class ReviewService
                   WHERE id = ?',
                 array('i', $deferred ? 1 : 0, 'i', $itemId)
             );
+            self::moveReadyBatchToInReview($batchId, $batchStatus);
             $fresh = self::fetchJoinedItem($itemId);
             if ($fresh === null) {
                 Api::error('not_found', 'Item not found', 404);
@@ -682,6 +699,21 @@ class ReviewService
             }
             Api::error('invalid_state', 'This batch cannot be changed in status ' . $batchStatus, 409);
         }
+    }
+
+    /**
+     * First human review activity on a ready batch moves it to in_review.
+     * Uploading/analyzing batches keep their existing allowed behaviour.
+     */
+    private static function moveReadyBatchToInReview(int $batchId, string $batchStatus): void
+    {
+        if ($batchStatus !== 'ready') {
+            return;
+        }
+        ps_query(
+            "UPDATE hmcc_batch SET status = 'in_review', updated_at = NOW() WHERE id = ? AND status = 'ready'",
+            array('i', $batchId)
+        );
     }
 
     private static function canDecideOnRow(array $row, int $userId, bool $isLead, string $eventStatus): bool

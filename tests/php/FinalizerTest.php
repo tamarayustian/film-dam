@@ -222,6 +222,27 @@ function test_finalizer()
         $seedItem($a3Id, '2031-10-04 09:01:00');
         $seedItem($b1Id, '2031-10-04 09:00:00');
 
+        // Latest duplicate run groups rejected A3 with kept A1 so quarantine
+        // visibility filtering can be verified for items and peer summaries.
+        ps_query(
+            'INSERT INTO hmcc_duplicate_run (event_id, run_key, created_at) VALUES (?, ?, NOW())',
+            array('i', $mainEventId, 's', 'quarantine-leak-' . $token)
+        );
+        $leakRunId = (int) sql_insert_id();
+        ps_query(
+            'INSERT INTO hmcc_duplicate_group (event_id, run_id, created_at) VALUES (?, ?, NOW())',
+            array('i', $mainEventId, 'i', $leakRunId)
+        );
+        $leakGroupId = (int) sql_insert_id();
+        ps_query(
+            'INSERT INTO hmcc_duplicate_member (group_id, item_id, similarity_score) VALUES (?, ?, 0.95)',
+            array('i', $leakGroupId, 'i', $a3Id)
+        );
+        ps_query(
+            'INSERT INTO hmcc_duplicate_member (group_id, item_id, similarity_score) VALUES (?, ?, 0.94)',
+            array('i', $leakGroupId, 'i', $a1Id)
+        );
+
         // Initial resource owner is the reviewer; finalizer must transfer to owner 1.
         $ownerBefore = (int) ps_value('SELECT created_by AS `value` FROM resource WHERE ref = ?', array('i', $a2Res), 0);
         test_assert($ownerBefore === $reviewerUser, 'staging resource should initially be owned by uploader, got ' . $ownerBefore);
@@ -277,6 +298,26 @@ function test_finalizer()
         $decide($b1Res, 'keep', $reviewerUser);
         \Hmcc\Review\ReviewService::completeBatch($batchAId, $reviewerUser);
         \Hmcc\Review\ReviewService::completeBatch($batchBId, $reviewerUser);
+
+        // Staging/rejected items not yet finalized (quarantined_at NULL) stay
+        // visible to the assigned reviewer while the event is still open.
+        $stagingList = \Hmcc\Review\ReviewService::listItems($mainEventId, $batchAId, array(), $reviewerUser);
+        $stagingIds = array_map(static fn($row) => (int) $row['id'], $stagingList['items'] ?? array());
+        $stagingA3 = null;
+        foreach (($stagingList['items'] ?? array()) as $row) {
+            if ((int) $row['id'] === $a3Id) {
+                $stagingA3 = $row;
+            }
+        }
+        test_assert(
+            count($stagingIds) === 3
+                && in_array($a3Id, $stagingIds, true)
+                && (int) ($stagingList['counts']['reject'] ?? -1) === 1
+                && is_array($stagingA3)
+                && ($stagingA3['review_state'] ?? '') === 'reject'
+                && ($stagingA3['quarantined_at'] ?? null) === null,
+            'assigned reviewer should still see staging rejected item before finalization'
+        );
 
         setup_user(get_user($leadUser));
         // Pending/deferred item blocker (simulate an item changed outside the reviewed lock).
@@ -557,12 +598,103 @@ function test_finalizer()
                 . ' item=' . var_export($purgeAfter, true)
         );
         $mainEventView = \Hmcc\Review\Events::get($mainEventId);
+        $expectedDeadlineTs = (int) ps_value(
+            'SELECT UNIX_TIMESTAMP(?) AS value',
+            array('s', (string) $purgeAfter),
+            0
+        );
+        $expectedEarliestTs = (int) ps_value(
+            'SELECT UNIX_TIMESTAMP(?) AS value',
+            array('s', (string) $purgeAfter),
+            0
+        );
         test_assert(
             array_key_exists('quarantine_deadline', $mainEventView)
                 && ($mainEventView['quarantine_deadline'] ?? null) === (string) $purgeAfter
-                && ($mainEventView['earliest_purge_after'] ?? null) === (string) $purgeAfter,
-            'Events::get should expose quarantine_deadline/earliest_purge_after, got ' . var_export($mainEventView, true)
+                && ($mainEventView['earliest_purge_after'] ?? null) === (string) $purgeAfter
+                && array_key_exists('quarantine_deadline_ts', $mainEventView)
+                && array_key_exists('earliest_purge_after_ts', $mainEventView)
+                && (int) ($mainEventView['quarantine_deadline_ts'] ?? -1) === $expectedDeadlineTs
+                && (int) ($mainEventView['earliest_purge_after_ts'] ?? -1) === $expectedEarliestTs,
+            'Events::get should expose quarantine_deadline/earliest_purge_after and epoch fields, got '
+                . var_export($mainEventView, true)
         );
+        $listedMainEvent = null;
+        foreach (\Hmcc\Review\Events::list() as $listedEvent) {
+            if ((int) ($listedEvent['id'] ?? 0) === $mainEventId) {
+                $listedMainEvent = $listedEvent;
+            }
+        }
+        test_assert(
+            is_array($listedMainEvent)
+                && ($listedMainEvent['quarantine_deadline'] ?? null) === (string) $purgeAfter
+                && (int) ($listedMainEvent['quarantine_deadline_ts'] ?? -1) === $expectedDeadlineTs
+                && (int) ($listedMainEvent['earliest_purge_after_ts'] ?? -1) === $expectedEarliestTs,
+            'Events::list should expose epoch deadline fields matching DB values, got '
+                . var_export($listedMainEvent, true)
+        );
+
+        // Quarantined rejected items are never visible to normal reviewers
+        // after finalization; leads still see/manage them.
+        setup_user(get_user($reviewerUser));
+        $reviewerFinalList = \Hmcc\Review\ReviewService::listItems($mainEventId, $batchAId, array(), $reviewerUser);
+        $reviewerFinalIds = array_map(static fn($row) => (int) $row['id'], $reviewerFinalList['items'] ?? array());
+        $reviewerA1 = null;
+        foreach (($reviewerFinalList['items'] ?? array()) as $row) {
+            if ((int) $row['id'] === $a1Id) {
+                $reviewerA1 = $row;
+            }
+        }
+        test_assert(
+            count($reviewerFinalIds) === 2
+                && in_array($a1Id, $reviewerFinalIds, true)
+                && in_array($a2Id, $reviewerFinalIds, true)
+                && !in_array($a3Id, $reviewerFinalIds, true)
+                && (int) ($reviewerFinalList['counts']['total'] ?? -1) === 2
+                && (int) ($reviewerFinalList['counts']['reject'] ?? -1) === 0
+                && (int) ($reviewerFinalList['counts']['duplicate_items'] ?? -1) === 1
+                && is_array($reviewerA1)
+                && ($reviewerA1['duplicate_peers'] ?? null) === array()
+                && (int) ($reviewerA1['duplicate_group_size'] ?? -1) === 1,
+            'normal reviewer list must exclude quarantined item and its peer summary, got '
+                . var_export($reviewerFinalList, true)
+        );
+        $reviewerEventFinal = \Hmcc\Review\ReviewService::listItems($mainEventId, null, array(), $reviewerUser);
+        $reviewerEventFinalIds = array_map(
+            static fn($row) => (int) $row['id'],
+            $reviewerEventFinal['items'] ?? array()
+        );
+        test_assert(
+            !in_array($a3Id, $reviewerEventFinalIds, true)
+                && (int) ($reviewerEventFinal['counts']['total'] ?? -1) === 3
+                && (int) ($reviewerEventFinal['counts']['reject'] ?? -1) === 0,
+            'normal reviewer event list must exclude quarantine item from counts/items'
+        );
+        setup_user(get_user($leadUser));
+        $leadFinalBatch = \Hmcc\Review\ReviewService::listItems($mainEventId, $batchAId, array(), $leadUser);
+        $leadFinalA3 = null;
+        $leadFinalA1 = null;
+        foreach (($leadFinalBatch['items'] ?? array()) as $row) {
+            if ((int) $row['id'] === $a3Id) {
+                $leadFinalA3 = $row;
+            }
+            if ((int) $row['id'] === $a1Id) {
+                $leadFinalA1 = $row;
+            }
+        }
+        test_assert(
+            count($leadFinalBatch['items'] ?? array()) === 3
+                && is_array($leadFinalA3)
+                && ($leadFinalA3['review_state'] ?? '') === 'reject'
+                && ($leadFinalA3['quarantined_at'] ?? null) !== null
+                && is_array($leadFinalA1)
+                && (int) ($leadFinalA1['duplicate_group_size'] ?? -1) === 2
+                && count($leadFinalA1['duplicate_peers'] ?? array()) === 1
+                && (int) ($leadFinalA1['duplicate_peers'][0]['item_id'] ?? 0) === $a3Id,
+            'lead should still list quarantined item and its peer summary, got '
+                . var_export(array($leadFinalBatch, $leadFinalA1, $leadFinalA3), true)
+        );
+        setup_user(get_user($leadUser));
 
         // Audit event.finalize with before/after filenames + collection info.
         $finAudit = ps_query(
@@ -727,6 +859,13 @@ function test_finalizer()
             }
         }
         test_assert($anyRevDecide === false, 'reviewer must not have can_decide while event reopened');
+        $revReopenedIds = array_map(static fn($row) => (int) $row['id'], $revList['items'] ?? array());
+        test_assert(
+            !in_array($a3Id, $revReopenedIds, true)
+                && count($revReopenedIds) === 3
+                && (int) ($revList['counts']['reject'] ?? -1) === 0,
+            'reviewer list must keep quarantined rejected item hidden after reopen'
+        );
         hmcc_review_test_expect_error(
             static function () use ($a3Res, $reviewerUser, $decide): void {
                 $decide($a3Res, 'keep', $reviewerUser);
@@ -745,6 +884,19 @@ function test_finalizer()
             }
         }
         test_assert($anyLeadDecide === true, 'lead must have can_decide while event reopened');
+        $leadReopenedA3 = null;
+        foreach (($leadList['items'] ?? array()) as $row) {
+            if ((int) $row['id'] === $a3Id) {
+                $leadReopenedA3 = $row;
+            }
+        }
+        test_assert(
+            is_array($leadReopenedA3)
+                && ($leadReopenedA3['review_state'] ?? '') === 'reject'
+                && ($leadReopenedA3['quarantined_at'] ?? null) !== null
+                && count($leadList['items'] ?? array()) === 4,
+            'lead list should include quarantined rejected item after reopen'
+        );
 
         // Restore rejected A3 -> keep, and reject previously kept A1.
         $decide($a3Res, 'keep', $leadUser);
@@ -765,6 +917,37 @@ function test_finalizer()
         );
         test_assert((int) ($undeferredB1['deferred'] ?? -1) === 0, 'lead undefer should work while reopened');
 
+        // Re-finalize enqueue upserts: running jobs keep running/attempts/locks
+        // and flag rerun_requested=1; terminal jobs requeue with flag reset 0.
+        $runningFaceJobId = (int) ps_value(
+            'SELECT id AS `value` FROM hmcc_job WHERE dedupe_key = ?',
+            array('s', 'detect_faces_item:' . $a2Res),
+            0
+        );
+        $terminalActionJobId = (int) ps_value(
+            'SELECT id AS `value` FROM hmcc_job WHERE dedupe_key = ?',
+            array('s', 'suggest_actions:' . $a2Res),
+            0
+        );
+        test_assert(
+            $runningFaceJobId > 0 && $terminalActionJobId > 0,
+            'existing enrichment jobs should exist before re-finalize upsert check'
+        );
+        ps_query(
+            "UPDATE hmcc_job
+                SET status = 'running', attempts = 1, locked_at = NOW(), locked_by = 'worker-rerun',
+                    rerun_requested = 0, payload_json = '{\"stale\":true}'
+              WHERE id = ?",
+            array('i', $runningFaceJobId)
+        );
+        ps_query(
+            "UPDATE hmcc_job
+                SET status = 'succeeded', attempts = 2, finished_at = NOW(), rerun_requested = 1,
+                    payload_json = '{\"stale\":true}'
+              WHERE id = ?",
+            array('i', $terminalActionJobId)
+        );
+
         $a3QuarantineBefore = ps_query(
             'SELECT quarantined_at, purge_after FROM hmcc_item WHERE id = ?',
             array('i', $a3Id)
@@ -777,6 +960,31 @@ function test_finalizer()
                 && (int) ($refinalize['kept_count'] ?? -1) === 3
                 && (int) ($refinalize['rejected_count'] ?? -1) === 1,
             're-finalize summary mismatch: ' . var_export($refinalize, true)
+        );
+        $runningFaceJobRow = ps_query('SELECT * FROM hmcc_job WHERE id = ?', array('i', $runningFaceJobId))[0] ?? array();
+        $terminalActionJobRow = ps_query('SELECT * FROM hmcc_job WHERE id = ?', array('i', $terminalActionJobId))[0] ?? array();
+        $runningFacePayload = json_decode((string) ($runningFaceJobRow['payload_json'] ?? ''), true);
+        $terminalActionPayload = json_decode((string) ($terminalActionJobRow['payload_json'] ?? ''), true);
+        test_assert(
+            ($runningFaceJobRow['status'] ?? '') === 'running'
+                && (int) ($runningFaceJobRow['attempts'] ?? -1) === 1
+                && ($runningFaceJobRow['locked_by'] ?? '') === 'worker-rerun'
+                && ($runningFaceJobRow['locked_at'] ?? null) !== null
+                && (int) ($runningFaceJobRow['rerun_requested'] ?? -1) === 1
+                && is_array($runningFacePayload)
+                && (int) ($runningFacePayload['resource_id'] ?? 0) === $a2Res,
+            'running job upsert should update payload and set rerun_requested while preserving running state, got '
+                . var_export($runningFaceJobRow, true)
+        );
+        test_assert(
+            ($terminalActionJobRow['status'] ?? '') === 'queued'
+                && (int) ($terminalActionJobRow['attempts'] ?? -1) === 0
+                && ($terminalActionJobRow['finished_at'] ?? null) === null
+                && (int) ($terminalActionJobRow['rerun_requested'] ?? -1) === 0
+                && is_array($terminalActionPayload)
+                && (int) ($terminalActionPayload['resource_id'] ?? 0) === $a2Res,
+            'terminal job upsert should requeue and reset rerun_requested=0, got '
+                . var_export($terminalActionJobRow, true)
         );
         test_assert(
             (int) ps_value(
@@ -1134,8 +1342,13 @@ function test_finalizer()
         $evAfterAllPurge = \Hmcc\Review\Events::get($mainEventId);
         test_assert(
             ($evAfterAllPurge['earliest_purge_after'] ?? null) === null
-                && ($evAfterAllPurge['quarantine_deadline'] ?? null) === $pastPurgeAfter,
-            'Event query should retain persisted deadline when rejected rows are gone, got ' . var_export($evAfterAllPurge, true)
+                && array_key_exists('earliest_purge_after_ts', $evAfterAllPurge)
+                && $evAfterAllPurge['earliest_purge_after_ts'] === null
+                && ($evAfterAllPurge['quarantine_deadline'] ?? null) === $pastPurgeAfter
+                && (int) ($evAfterAllPurge['quarantine_deadline_ts'] ?? -1)
+                    === (int) ps_value('SELECT UNIX_TIMESTAMP(?) AS value', array('s', (string) $pastPurgeAfter), 0),
+            'Event query should retain persisted deadline and epoch when rejected rows are gone, got '
+                . var_export($evAfterAllPurge, true)
         );
         setup_user(get_user($leadUser));
         hmcc_review_test_expect_error(
@@ -1166,8 +1379,12 @@ function test_finalizer()
                 && array_key_exists('quarantine_deadline', $nrEv)
                 && $nrEv['quarantine_deadline'] === null
                 && array_key_exists('earliest_purge_after', $nrEv)
-                && $nrEv['earliest_purge_after'] === null,
-            'no-reject event deadline should be null, got ' . var_export($nrEv, true)
+                && $nrEv['earliest_purge_after'] === null
+                && array_key_exists('quarantine_deadline_ts', $nrEv)
+                && $nrEv['quarantine_deadline_ts'] === null
+                && array_key_exists('earliest_purge_after_ts', $nrEv)
+                && $nrEv['earliest_purge_after_ts'] === null,
+            'no-reject event deadline and epoch fields should be null, got ' . var_export($nrEv, true)
         );
         setup_user(get_user($leadUser));
         $nrReopen = \Hmcc\Review\Finalizer::reopen($nrEventId, $leadUser);
@@ -1327,10 +1544,55 @@ function test_finalizer()
                 )) === 1,
             'retry purge should be idempotent with one audit row'
         );
+        test_assert(
+            (int) ps_value('SELECT IS_FREE_LOCK(?) AS value', array('s', 'hmcc_event_reopen:' . $rtpEventId), 0) === 1,
+            'purge should release the per-event reopen lock'
+        );
+
+        // Revalidation immediately before core deletion: if reopen/state change
+        // happens after selection, no resource may be deleted or audited.
+        $raceEvent = $createFinalizedEvent('Reopen Race Event ' . $token, '2031-10-10', true);
+        $raceEventId = (int) $raceEvent['event_id'];
+        $raceRejectId = (int) $raceEvent['reject_item_id'];
+        $raceRejectRes = (int) $raceEvent['reject_resource_id'];
+        ps_query(
+            'UPDATE hmcc_item SET purge_after = DATE_SUB(NOW(), INTERVAL 1 MINUTE) WHERE id = ?',
+            array('i', $raceRejectId)
+        );
+        $raceHookFired = false;
+        \Hmcc\Review\Quarantine::setBeforeCoreDeleteHook(
+            static function () use ($raceEventId, &$raceHookFired): void {
+                $raceHookFired = true;
+                ps_query(
+                    "UPDATE hmcc_event SET status = 'reopened', updated_at = NOW() WHERE id = ?",
+                    array('i', $raceEventId)
+                );
+            }
+        );
+        setup_user(get_user(1));
+        $racePurged = \Hmcc\Review\Quarantine::purgeExpired(date('Y-m-d H:i:s'));
+        \Hmcc\Review\Quarantine::setBeforeCoreDeleteHook(null);
+        test_assert(
+            $raceHookFired === true
+                && $racePurged === 0
+                && is_array(get_resource_data($raceRejectRes))
+                && (int) ps_value('SELECT COUNT(*) AS `value` FROM hmcc_item WHERE id = ?', array('i', $raceRejectId), 0) === 1
+                && (int) ps_value(
+                    "SELECT COUNT(*) AS `value` FROM hmcc_audit WHERE action = 'quarantine.purge' AND object_id = ?",
+                    array('i', $raceRejectId),
+                    0
+                ) === 0,
+            'purge must skip core deletion and cleanup when event state changes before delete, got purged=' . $racePurged
+        );
+        test_assert(
+            (int) ps_value('SELECT IS_FREE_LOCK(?) AS value', array('s', 'hmcc_event_reopen:' . $raceEventId), 0) === 1,
+            'skipped purge must still release the per-event reopen lock'
+        );
     } finally {
         setup_user(get_user(1));
         if (class_exists('Hmcc\\Review\\Quarantine', false)) {
             \Hmcc\Review\Quarantine::setAfterDeleteHook(null);
+            \Hmcc\Review\Quarantine::setBeforeCoreDeleteHook(null);
         }
         // Clean test-scoped extra plugin rows before shared cleanup removes resources/events.
         try {

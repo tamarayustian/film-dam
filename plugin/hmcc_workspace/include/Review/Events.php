@@ -19,6 +19,52 @@ require_once dirname(__DIR__) . '/Library.php';
 class Events
 {
     public const TIMEZONE = 'Asia/Hong_Kong';
+    public const EVENT_REOPEN_LOCK_TIMEOUT_SECONDS = 5;
+
+    /**
+     * Named DB lock serializing quarantine purge and event reopen per event.
+     * Held across purge core deletion and reopen commit so purge can never
+     * delete a resource after a concurrent reopen has committed.
+     */
+    public static function eventReopenLockName(int $eventId): string
+    {
+        return 'hmcc_event_reopen:' . $eventId;
+    }
+
+    public static function acquireEventReopenLock(int $eventId, ?int $timeout = null): bool
+    {
+        $timeout = $timeout === null ? self::EVENT_REOPEN_LOCK_TIMEOUT_SECONDS : $timeout;
+        try {
+            $rows = ps_query(
+                'SELECT GET_LOCK(?, ?) AS value',
+                array('s', self::eventReopenLockName($eventId), 'i', $timeout),
+                '',
+                -1,
+                true,
+                0
+            );
+        } catch (\Throwable $e) {
+            return false;
+        }
+        $value = $rows[0]['value'] ?? null;
+        return $value !== null && (int) $value === 1;
+    }
+
+    public static function releaseEventReopenLock(int $eventId): void
+    {
+        try {
+            ps_query(
+                'SELECT RELEASE_LOCK(?) AS value',
+                array('s', self::eventReopenLockName($eventId)),
+                '',
+                -1,
+                true,
+                0
+            );
+        } catch (\Throwable $ignore) {
+            // Lock is also released automatically when the DB connection closes.
+        }
+    }
 
     public static function requireAuthenticated(): void
     {
@@ -219,28 +265,36 @@ class Events
     public static function closeCards(int $eventId, int $userId): array
     {
         self::requireActor($userId, 'hmcc_manage_events');
-        $event = self::fetchRawEvent($eventId);
-        if ($event === null) {
+        if ($eventId <= 0) {
             Api::error('not_found', 'Event not found', 404);
         }
-        $status = (string) $event['status'];
-        if (!in_array($status, array('collecting', 'reviewing', 'ready'), true)) {
-            Api::error('invalid_state', 'Cards cannot be closed for an event in status ' . $status, 409);
-        }
-        if ($event['cards_closed_at'] !== null) {
-            return self::get($eventId);
-        }
+        $closedId = self::runInTransaction(function () use ($eventId, $userId): int {
+            $event = self::lockEvent($eventId);
+            $status = (string) $event['status'];
+            if (!in_array($status, array('collecting', 'reviewing', 'ready'), true)) {
+                Api::error('invalid_state', 'Cards cannot be closed for an event in status ' . $status, 409);
+            }
+            if (($event['cards_closed_at'] ?? null) !== null) {
+                return $eventId;
+            }
 
-        $newStatus = $status === 'collecting' ? 'reviewing' : $status;
-        ps_query(
-            'UPDATE hmcc_event SET status = ?, cards_closed_at = NOW(), updated_at = NOW() WHERE id = ?',
-            array('s', $newStatus, 'i', $eventId)
-        );
-        self::audit($userId, 'event.close_cards', 'event', $eventId, $eventId, array(
-            'previous_status' => $status,
-            'status' => $newStatus,
-        ));
-        return self::get($eventId);
+            $newStatus = $status === 'collecting' ? 'reviewing' : $status;
+            ps_query(
+                'UPDATE hmcc_event
+                    SET status = ?, cards_closed_at = NOW(), updated_at = NOW()
+                  WHERE id = ? AND status = ? AND cards_closed_at IS NULL',
+                array('s', $newStatus, 'i', $eventId, 's', $status)
+            );
+            if (sql_affected_rows() !== 1) {
+                Api::error('invalid_state', 'Cards could not be closed for an event in status ' . $status, 409);
+            }
+            self::audit($userId, 'event.close_cards', 'event', $eventId, $eventId, array(
+                'previous_status' => $status,
+                'status' => $newStatus,
+            ));
+            return $eventId;
+        });
+        return self::get($closedId);
     }
 
     /**
@@ -249,26 +303,34 @@ class Events
     public static function cancel(int $eventId, int $userId): array
     {
         self::requireActor($userId, 'hmcc_manage_events');
-        $event = self::fetchRawEvent($eventId);
-        if ($event === null) {
+        if ($eventId <= 0) {
             Api::error('not_found', 'Event not found', 404);
         }
-        $status = (string) $event['status'];
-        if ($status === 'cancelled') {
-            return self::get($eventId);
-        }
-        if (in_array($status, array('finalized', 'reopened'), true)) {
-            Api::error('not_cancellable', 'A finalized event cannot be cancelled', 409);
-        }
+        self::runInTransaction(function () use ($eventId, $userId): void {
+            $event = self::lockEvent($eventId);
+            $status = (string) $event['status'];
+            if ($status === 'cancelled') {
+                return;
+            }
+            if (in_array($status, array('finalized', 'reopened'), true)) {
+                Api::error('not_cancellable', 'A finalized event cannot be cancelled', 409);
+            }
+            if (!in_array($status, array('collecting', 'reviewing', 'ready'), true)) {
+                Api::error('invalid_state', 'Event cannot be cancelled in status ' . $status, 409);
+            }
 
-        ps_query(
-            "UPDATE hmcc_event SET status = 'cancelled', updated_at = NOW() WHERE id = ?",
-            array('i', $eventId)
-        );
-        self::audit($userId, 'event.cancel', 'event', $eventId, $eventId, array(
-            'previous_status' => $status,
-            'status' => 'cancelled',
-        ));
+            ps_query(
+                "UPDATE hmcc_event SET status = 'cancelled', updated_at = NOW() WHERE id = ? AND status = ?",
+                array('i', $eventId, 's', $status)
+            );
+            if (sql_affected_rows() !== 1) {
+                Api::error('invalid_state', 'Event status changed before cancellation; refresh and try again', 409);
+            }
+            self::audit($userId, 'event.cancel', 'event', $eventId, $eventId, array(
+                'previous_status' => $status,
+                'status' => 'cancelled',
+            ));
+        });
         return self::get($eventId);
     }
 
@@ -292,69 +354,76 @@ class Events
             Api::error('invalid_card_label', 'Card label must be 80 characters or fewer', 400);
         }
 
-        $event = self::fetchRawEvent($eventId);
-        if ($event === null) {
-            Api::error('not_found', 'Event not found', 404);
-        }
-        if (!in_array((string) $event['status'], array('collecting', 'reviewing'), true)) {
-            Api::error('invalid_state', 'Event is not accepting uploads in its current status', 409);
-        }
-        if ($event['cards_closed_at'] !== null) {
-            Api::error('cards_closed', 'Cards have been closed for this event', 409);
-        }
-
         $assignedReviewer = $reviewerUserId === null ? $userId : $reviewerUserId;
         if ($reviewerUserId !== null && $reviewerUserId !== $userId && !Auth::can('hmcc_manage_events')) {
             Api::error('forbidden', 'Only a FILM lead can assign a different reviewer', 403);
         }
-        $reviewer = get_user($assignedReviewer);
-        if (!is_array($reviewer) || empty($reviewer['ref'])) {
-            Api::error('invalid_reviewer', 'Assigned reviewer does not exist', 400);
-        }
-        if (!self::userCanReview($assignedReviewer)) {
-            Api::error('invalid_reviewer', 'Assigned reviewer does not hold review permission', 400);
-        }
 
-        $duplicate = ps_query(
-            'SELECT id FROM hmcc_batch WHERE event_id = ? AND card_label = ? LIMIT 1',
-            array('i', $eventId, 's', $cardLabel)
-        );
-        if (count($duplicate) > 0) {
-            Api::error('duplicate_batch', 'A batch with this card label already exists for the event', 409);
-        }
+        $batchId = self::runInTransaction(function () use (
+            $eventId,
+            $cardLabel,
+            $userId,
+            $clockOffsetSeconds,
+            $assignedReviewer
+        ): int {
+            $event = self::lockEvent($eventId);
+            if (!in_array((string) $event['status'], array('collecting', 'reviewing'), true)) {
+                Api::error('invalid_state', 'Event is not accepting uploads in its current status', 409);
+            }
+            if (($event['cards_closed_at'] ?? null) !== null) {
+                Api::error('cards_closed', 'Cards have been closed for this event', 409);
+            }
 
-        try {
-            ps_query(
-                'INSERT INTO hmcc_batch
-                    (event_id, card_label, reviewer_user_id, clock_offset_seconds, status, created_by, created_at, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?, NOW(), NOW())',
-                array(
-                    'i', $eventId,
-                    's', $cardLabel,
-                    'i', $assignedReviewer,
-                    'i', $clockOffsetSeconds,
-                    's', 'uploading',
-                    'i', $userId,
-                )
+            $reviewer = get_user($assignedReviewer);
+            if (!is_array($reviewer) || empty($reviewer['ref'])) {
+                Api::error('invalid_reviewer', 'Assigned reviewer does not exist', 400);
+            }
+            if (!self::userCanReview($assignedReviewer)) {
+                Api::error('invalid_reviewer', 'Assigned reviewer does not hold review permission', 400);
+            }
+
+            $duplicate = ps_query(
+                'SELECT id FROM hmcc_batch WHERE event_id = ? AND card_label = ? FOR UPDATE',
+                array('i', $eventId, 's', $cardLabel)
             );
-        } catch (\Throwable $e) {
-            if (self::isDuplicateKeyError($e)) {
+            if (count($duplicate) > 0) {
                 Api::error('duplicate_batch', 'A batch with this card label already exists for the event', 409);
             }
-            throw $e;
-        }
 
-        $batchId = (int) sql_insert_id();
-        if ($batchId <= 0) {
-            Api::error('batch_create_failed', 'Could not create the batch', 500);
-        }
+            try {
+                ps_query(
+                    'INSERT INTO hmcc_batch
+                        (event_id, card_label, reviewer_user_id, clock_offset_seconds, status, created_by, created_at, updated_at)
+                     VALUES (?, ?, ?, ?, ?, ?, NOW(), NOW())',
+                    array(
+                        'i', $eventId,
+                        's', $cardLabel,
+                        'i', $assignedReviewer,
+                        'i', $clockOffsetSeconds,
+                        's', 'uploading',
+                        'i', $userId,
+                    )
+                );
+            } catch (\Throwable $e) {
+                if (self::isDuplicateKeyError($e)) {
+                    Api::error('duplicate_batch', 'A batch with this card label already exists for the event', 409);
+                }
+                throw $e;
+            }
 
-        self::audit($userId, 'batch.create', 'batch', $batchId, $eventId, array(
-            'event_id' => $eventId,
-            'card_label' => $cardLabel,
-            'reviewer_user_id' => $assignedReviewer,
-            'clock_offset_seconds' => $clockOffsetSeconds,
-        ));
+            $createdId = (int) sql_insert_id();
+            if ($createdId <= 0) {
+                Api::error('batch_create_failed', 'Could not create the batch', 500);
+            }
+
+            self::audit($userId, 'batch.create', 'batch', $createdId, $eventId, array(
+                'event_id' => $eventId,
+                'card_label' => $cardLabel,
+                'reviewer_user_id' => $assignedReviewer,
+                'clock_offset_seconds' => $clockOffsetSeconds,
+            ));
+            return $createdId;
+        });
 
         $batch = self::fetchBatch($batchId);
         if ($batch === null) {
@@ -417,6 +486,11 @@ class Events
     private static function eventSelectSql(): string
     {
         return "SELECT e.*,
+                       UNIX_TIMESTAMP(e.quarantine_deadline) AS quarantine_deadline_ts,
+                       UNIX_TIMESTAMP((SELECT MIN(i.purge_after) FROM hmcc_item i
+                          JOIN hmcc_batch b ON b.id = i.batch_id
+                          WHERE i.event_id = e.id AND i.review_state = 'reject'
+                            AND i.purge_after IS NOT NULL AND b.status <> 'void')) AS earliest_purge_after_ts,
                        (SELECT COUNT(*) FROM hmcc_batch b WHERE b.event_id = e.id) AS batch_count,
                        (SELECT COUNT(*) FROM hmcc_batch b WHERE b.event_id = e.id AND b.upload_closed_at IS NULL) AS open_batch_count,
                        (SELECT COUNT(*) FROM hmcc_item i WHERE i.event_id = e.id) AS item_count,
@@ -454,12 +528,82 @@ class Events
         return self::normalizeEvent($rows[0]);
     }
 
+    private static function lockEvent(int $eventId): array
+    {
+        if ($eventId <= 0) {
+            Api::error('not_found', 'Event not found', 404);
+        }
+        $rows = ps_query('SELECT * FROM hmcc_event WHERE id = ? FOR UPDATE', array('i', $eventId));
+        if (count($rows) === 0) {
+            Api::error('not_found', 'Event not found', 404);
+        }
+        return $rows[0];
+    }
+
+    /**
+     * Run $callback in a DB transaction (same pattern as the other services).
+     *
+     * @template T
+     * @param callable():T $callback
+     * @return T
+     */
+    private static function runInTransaction(callable $callback)
+    {
+        $useCoreTransactions = !empty($GLOBALS['use_db_transaction']) && function_exists('db_begin_transaction');
+        $previousFlag = $GLOBALS['sql_transaction_in_progress'] ?? null;
+        $previousUseError = $GLOBALS['use_error_exception'] ?? false;
+        $GLOBALS['use_error_exception'] = true;
+
+        if ($useCoreTransactions) {
+            if (!db_begin_transaction('hmcc_events')) {
+                $GLOBALS['use_error_exception'] = $previousUseError;
+                Api::error('transaction_failed', 'Could not start a database transaction', 500);
+            }
+        } else {
+            $GLOBALS['sql_transaction_in_progress'] = true;
+            ps_query('START TRANSACTION', array(), '', -1, false, 0);
+        }
+
+        try {
+            $result = $callback();
+            if ($useCoreTransactions) {
+                if (!db_end_transaction('hmcc_events')) {
+                    Api::error('transaction_failed', 'Could not commit the database transaction', 500);
+                }
+            } else {
+                ps_query('COMMIT', array(), '', -1, false, 0);
+            }
+            return $result;
+        } catch (\Throwable $e) {
+            try {
+                if ($useCoreTransactions) {
+                    db_rollback_transaction('hmcc_events');
+                } else {
+                    ps_query('ROLLBACK', array(), '', -1, false, 0);
+                }
+            } catch (\Throwable $ignore) {
+                // Preserve the original failure.
+            }
+            throw $e;
+        } finally {
+            $GLOBALS['use_error_exception'] = $previousUseError;
+            if (!$useCoreTransactions) {
+                if ($previousFlag === null) {
+                    unset($GLOBALS['sql_transaction_in_progress']);
+                } else {
+                    $GLOBALS['sql_transaction_in_progress'] = $previousFlag;
+                }
+            }
+        }
+    }
+
     private static function normalizeEvent(array $row): array
     {
         foreach (array(
             'id', 'library_workspace_id', 'final_collection_id', 'finalized_by',
             'reopen_count', 'created_by', 'batch_count', 'open_batch_count',
             'item_count', 'pending_count', 'keep_count', 'reject_count',
+            'quarantine_deadline_ts', 'earliest_purge_after_ts',
         ) as $key) {
             if (array_key_exists($key, $row) && $row[$key] !== null) {
                 $row[$key] = (int) $row[$key];

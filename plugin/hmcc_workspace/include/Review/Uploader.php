@@ -572,17 +572,45 @@ class Uploader
                 Api::error('invalid_state', 'The event is not open for batch uploads', 409);
             }
 
-            ps_query(
-                "UPDATE hmcc_batch
-                    SET upload_closed_at = NOW(), status = 'analyzing', updated_at = NOW()
-                  WHERE id = ?",
+            // Lock the batch's items too so concurrent worker completion of the
+            // last pending analysis cannot race past closure: with zero pending
+            // items the closed batch is immediately ready/analyzed, otherwise
+            // the worker promotes it once the last item finishes.
+            $itemRows = ps_query(
+                'SELECT id, analysis_state FROM hmcc_item WHERE batch_id = ? FOR UPDATE',
                 array('i', $batchId)
             );
+            $pendingCount = 0;
+            foreach ($itemRows as $itemRow) {
+                if ((string) ($itemRow['analysis_state'] ?? '') === 'pending') {
+                    $pendingCount++;
+                }
+            }
+            $newStatus = $pendingCount > 0 ? 'analyzing' : 'ready';
+            if ($newStatus === 'ready') {
+                ps_query(
+                    "UPDATE hmcc_batch
+                        SET upload_closed_at = NOW(), status = 'ready', analyzed_at = NOW(), updated_at = NOW()
+                      WHERE id = ? AND upload_closed_at IS NULL",
+                    array('i', $batchId)
+                );
+            } else {
+                ps_query(
+                    "UPDATE hmcc_batch
+                        SET upload_closed_at = NOW(), status = 'analyzing', analyzed_at = NULL, updated_at = NOW()
+                      WHERE id = ? AND upload_closed_at IS NULL",
+                    array('i', $batchId)
+                );
+            }
+            if (sql_affected_rows() !== 1) {
+                Api::error('invalid_state', 'Batch was closed concurrently; refresh and try again', 409);
+            }
 
             Events::audit($userId, 'batch.close', 'batch', $batchId, $eventId, array(
                 'card_label' => (string) ($batchRow['card_label'] ?? ''),
                 'previous_status' => $batchStatus,
-                'status' => 'analyzing',
+                'status' => $newStatus,
+                'pending_analysis_count' => $pendingCount,
             ));
 
             $fresh = Events::findBatch($batchId);

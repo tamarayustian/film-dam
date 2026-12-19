@@ -771,8 +771,11 @@ class Finalizer
         if ($eventId <= 0) {
             Api::error('not_found', 'Event not found', 404);
         }
-
-        return self::runInTransaction(function () use ($eventId, $userId): array {
+        if (!Events::acquireEventReopenLock($eventId)) {
+            Api::error('event_busy', 'Event is currently being processed; try again', 409);
+        }
+        try {
+            return self::runInTransaction(function () use ($eventId, $userId): array {
             $eventRows = ps_query('SELECT * FROM hmcc_event WHERE id = ? FOR UPDATE', array('i', $eventId));
             if (count($eventRows) === 0) {
                 Api::error('not_found', 'Event not found', 404);
@@ -841,7 +844,10 @@ class Finalizer
                 'quarantine_deadline' => ($eventDeadline !== null && $eventDeadline !== '') ? (string) $eventDeadline : null,
                 'earliest_purge_after' => ($earliest !== null && $earliest !== '') ? (string) $earliest : null,
             );
-        });
+            });
+        } finally {
+            Events::releaseEventReopenLock($eventId);
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1023,11 +1029,13 @@ class Finalizer
         ps_query(
             "INSERT INTO hmcc_job
                 (type, payload_json, dedupe_key, status, priority, attempts, max_attempts,
-                 available_at, created_at, updated_at)
-             VALUES (?, ?, ?, 'queued', 50, 0, 3, NOW(), NOW(), NOW())
+                 rerun_requested, available_at, created_at, updated_at)
+             VALUES (?, ?, ?, 'queued', 50, 0, 3, 0, NOW(), NOW(), NOW())
              ON DUPLICATE KEY UPDATE
                 payload_json = VALUES(payload_json),
                 priority = VALUES(priority),
+                rerun_requested = IF(status = 'running', 1,
+                    IF(status IN ('succeeded','failed','cancelled'), 0, rerun_requested)),
                 available_at = IF(status IN ('succeeded','failed','cancelled'), NOW(), available_at),
                 locked_at = IF(status IN ('succeeded','failed','cancelled'), NULL, locked_at),
                 locked_by = IF(status IN ('succeeded','failed','cancelled'), NULL, locked_by),

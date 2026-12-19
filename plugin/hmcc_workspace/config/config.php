@@ -45,3 +45,7 @@ $hmcc_action_backfill_limit = 50;
 // Worker / job.
 $hmcc_worker_poll_seconds = 2;
 $hmcc_job_batch = 4;
+// Running jobs with a lock older than this many seconds are treated as stale
+// and may be retried by an admin (must be a positive integer; <=0 falls back
+// to 1800).
+$hmcc_job_stale_seconds = 1800;

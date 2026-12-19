@@ -434,6 +434,34 @@ function test_actionrun()
             'queued jobs must not be duplicated or recreated on rerun'
         );
 
+        // --- running dedupe job: update payload/priority + rerun_requested --
+        ps_query(
+            "UPDATE hmcc_job
+                SET status = 'running', attempts = 1, locked_at = NOW(), locked_by = 'worker-run',
+                    priority = 20, rerun_requested = 0, payload_json = '{\"stale\":true}'
+              WHERE dedupe_key = ?",
+            array('s', 'suggest_actions:' . $res['A'])
+        );
+        $runningRerun = \Hmcc\Actions\ActionRun::backfill($actionUser, array('event_id' => $eventId));
+        $runningJob = hmcc_actionrun_jobs_for(array($res['A']))[$res['A']] ?? array();
+        $runningPayload = json_decode((string) ($runningJob['payload_json'] ?? ''), true);
+        test_assert(
+            (int) ($runningRerun['created'] ?? -1) === 0
+                && (int) ($runningRerun['requeued'] ?? -1) === 0
+                && (int) ($runningRerun['existing'] ?? -1) === 2
+                && ($runningJob['status'] ?? '') === 'running'
+                && (int) ($runningJob['attempts'] ?? -1) === 1
+                && ($runningJob['locked_by'] ?? '') === 'worker-run'
+                && ($runningJob['locked_at'] ?? null) !== null
+                && (int) ($runningJob['rerun_requested'] ?? -1) === 1
+                && (int) ($runningJob['priority'] ?? -1) === 50
+                && is_array($runningPayload)
+                && (int) ($runningPayload['resource_id'] ?? 0) === $res['A']
+                && (int) ($runningPayload['event_id'] ?? 0) === $eventId,
+            'rerun of a running job should preserve running state/attempts/locks, update payload/priority and set rerun_requested=1, got '
+                . var_export(array($runningRerun, $runningJob), true)
+        );
+
         // --- terminal jobs requeued (succeeded/failed/cancelled) ----------
         ps_query(
             "UPDATE hmcc_job SET status = 'succeeded', attempts = 2, locked_at = NOW(), locked_by = 'old-worker',
@@ -466,7 +494,8 @@ function test_actionrun()
                     && ($job['locked_by'] ?? null) === null
                     && ($job['finished_at'] ?? null) === null
                     && ($job['last_error'] ?? null) === null
-                    && ($job['result_json'] ?? null) === null,
+                    && ($job['result_json'] ?? null) === null
+                    && (int) ($job['rerun_requested'] ?? -1) === 0,
                 "terminal job $label should be requeued cleanly, got " . var_export($job, true)
             );
         }

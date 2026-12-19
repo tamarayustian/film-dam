@@ -69,7 +69,7 @@ function hmcc_not_null_constraints(): array
         'hmcc_face_observation' => array('resource_id', 'source', 'embedding_blob'),
         'hmcc_face_cluster' => array('status'),
         'hmcc_face_cluster_member' => array('resource_id', 'is_reference'),
-        'hmcc_job' => array('type', 'status', 'priority', 'attempts', 'max_attempts'),
+        'hmcc_job' => array('type', 'status', 'priority', 'attempts', 'max_attempts', 'rerun_requested'),
         'hmcc_audit' => array('action', 'object_type', 'object_id'),
     );
 }
@@ -92,6 +92,7 @@ function hmcc_apply_schema_constraints(): void
     }
     hmcc_ensure_event_quarantine_deadline();
     hmcc_ensure_action_suggestion_node_owned();
+    hmcc_ensure_job_rerun_requested();
 }
 
 /**
@@ -190,6 +191,60 @@ function hmcc_ensure_action_suggestion_node_owned(): void
         ps_query(
             'ALTER TABLE `hmcc_action_suggestion`
                 MODIFY COLUMN `node_owned` TINYINT(1) NOT NULL DEFAULT 0',
+            array(),
+            '',
+            -1,
+            false
+        );
+    }
+}
+
+/**
+ * Ensure hmcc_job.rerun_requested exists as TINYINT(1) NOT NULL DEFAULT 0
+ * (idempotent backstop for existing installs; CheckDBStruct also adds it from
+ * dbstruct when missing). Enqueue while a dedupe job is running sets 1 so the
+ * worker knows to run again after finishing; terminal requeues reset 0.
+ */
+function hmcc_ensure_job_rerun_requested(): void
+{
+    $rows = ps_query(
+        "SELECT IS_NULLABLE, COLUMN_DEFAULT
+           FROM information_schema.columns
+          WHERE table_schema = DATABASE()
+            AND table_name = 'hmcc_job'
+            AND column_name = 'rerun_requested'
+          LIMIT 1",
+        array(),
+        '',
+        -1,
+        false
+    );
+    if (count($rows) === 0) {
+        ps_query(
+            "ALTER TABLE `hmcc_job`
+                ADD COLUMN `rerun_requested` TINYINT(1) NOT NULL DEFAULT 0 AFTER `finished_at`",
+            array(),
+            '',
+            -1,
+            false
+        );
+        return;
+    }
+    $nullable = strtoupper((string) ($rows[0]['IS_NULLABLE'] ?? '')) === 'YES';
+    $default = (string) ($rows[0]['COLUMN_DEFAULT'] ?? '');
+    if ($nullable || $default !== '0') {
+        if ($nullable) {
+            ps_query(
+                'UPDATE hmcc_job SET rerun_requested = 0 WHERE rerun_requested IS NULL',
+                array(),
+                '',
+                -1,
+                false
+            );
+        }
+        ps_query(
+            'ALTER TABLE `hmcc_job`
+                MODIFY COLUMN `rerun_requested` TINYINT(1) NOT NULL DEFAULT 0',
             array(),
             '',
             -1,

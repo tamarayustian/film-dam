@@ -1188,6 +1188,41 @@ function test_peopleservice()
             'sync rerun after completion must insert nothing, got ' . var_export($sync3, true)
         );
 
+        // Running cluster_faces job upsert: insert resI's remaining valid face
+        // and verify the existing running job keeps locks/attempts while
+        // payload updates and rerun_requested is set.
+        $preexistingClusterJobs = ps_query(
+            "SELECT id FROM hmcc_job WHERE dedupe_key = 'cluster_faces' LIMIT 1",
+            array()
+        );
+        if (count($preexistingClusterJobs) === 0) {
+            ps_query(
+                "INSERT INTO hmcc_job
+                    (type, payload_json, dedupe_key, status, priority, attempts, max_attempts,
+                     locked_at, locked_by, rerun_requested, available_at, created_at, updated_at)
+                 VALUES ('cluster_faces', '{\"trigger\":\"old\"}', 'cluster_faces', 'running', 50, 2, 3,
+                         NOW(), 'worker-sync', 0, NOW(), NOW(), NOW())",
+                array()
+            );
+            $clusterJobId = (int) sql_insert_id();
+            $syncEnqueue = \Hmcc\People\FaceObservationSync::run(0, false, true, array($resI));
+            $clusterJobRow = ps_query('SELECT * FROM hmcc_job WHERE id = ?', array('i', $clusterJobId))[0] ?? array();
+            $clusterPayload = json_decode((string) ($clusterJobRow['payload_json'] ?? ''), true);
+            test_assert(
+                (int) ($syncEnqueue['inserted'] ?? 0) === 1
+                    && $syncEnqueue['enqueued_cluster'] === true
+                    && ($clusterJobRow['status'] ?? '') === 'running'
+                    && (int) ($clusterJobRow['attempts'] ?? -1) === 2
+                    && ($clusterJobRow['locked_by'] ?? '') === 'worker-sync'
+                    && ($clusterJobRow['locked_at'] ?? null) !== null
+                    && (int) ($clusterJobRow['rerun_requested'] ?? -1) === 1
+                    && is_array($clusterPayload)
+                    && ($clusterPayload['trigger'] ?? '') === 'sync_face_observations',
+                'sync cluster_faces upsert should preserve running job and flag rerun_requested, got '
+                    . var_export(array($syncEnqueue, $clusterJobRow), true)
+            );
+        }
+
         // --- asset face_observations summary -------------------------------
         $asset = \Hmcc\Library::asset($resA);
         test_assert(

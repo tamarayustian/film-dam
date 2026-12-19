@@ -31,6 +31,7 @@ function test_libraryapi()
         'title_field' => 0,
         'title_node_baseline' => array(),
         'keyword_max' => 0,
+        'audit_max' => (int) ps_value('SELECT COALESCE(MAX(id), 0) AS value FROM hmcc_audit', array(), 0),
     );
 
     try {
@@ -329,6 +330,26 @@ function test_libraryapi()
                 && ($titleEdit['data']['title'] ?? null) === $editedTitle,
             'admin should edit title, got ' . var_export($titleEdit, true)
         );
+        $titleAuditRows = ps_query(
+            "SELECT * FROM hmcc_audit
+              WHERE action = 'item.manual_metadata' AND object_type = 'resource' AND object_id = ?
+              ORDER BY id DESC LIMIT 1",
+            array('i', $ref)
+        );
+        $titleAuditDetails = count($titleAuditRows) === 1
+            ? json_decode((string) ($titleAuditRows[0]['details_json'] ?? ''), true)
+            : null;
+        test_assert(
+            is_array($titleAuditDetails)
+                && (int) ($titleAuditRows[0]['actor_user_id'] ?? 0) === 1
+                && ($titleAuditDetails['resource_id'] ?? 0) === $ref
+                && ($titleAuditDetails['source'] ?? '') === 'manual'
+                && in_array('title', $titleAuditDetails['changed_fields'] ?? array(), true)
+                && ($titleAuditDetails['title']['after'] ?? null) === $editedTitle
+                && array_key_exists('before', $titleAuditDetails['title'] ?? array()),
+            'manual title edit should append item.manual_metadata audit with before/after, got '
+                . var_export(array($titleAuditRows, $titleAuditDetails), true)
+        );
         $freshAsset = \Hmcc\Library::asset($ref);
         test_assert(($freshAsset['title'] ?? null) === $editedTitle, 'saved title should persist in asset()');
         $titleSearch = \Hmcc\Library::search(array('q' => $editedTitle), 1, 10);
@@ -356,6 +377,27 @@ function test_libraryapi()
         test_assert(
             $freshActions === array('praying', 'smiling'),
             'action labels should persist in asset(), got ' . var_export($freshActions, true)
+        );
+        $actionAuditRows = ps_query(
+            "SELECT * FROM hmcc_audit
+              WHERE action = 'item.manual_metadata' AND object_type = 'resource' AND object_id = ?
+              ORDER BY id DESC LIMIT 1",
+            array('i', $ref)
+        );
+        $actionAuditDetails = count($actionAuditRows) === 1
+            ? json_decode((string) ($actionAuditRows[0]['details_json'] ?? ''), true)
+            : null;
+        test_assert(
+            is_array($actionAuditDetails)
+                && (int) ($actionAuditRows[0]['actor_user_id'] ?? 0) === 1
+                && in_array('actions', $actionAuditDetails['changed_fields'] ?? array(), true)
+                && ($actionAuditDetails['actions']['source'] ?? '') === 'manual'
+                && in_array('smiling', $actionAuditDetails['actions']['after'] ?? array(), true)
+                && in_array('praying', $actionAuditDetails['actions']['after'] ?? array(), true)
+                && is_array($actionAuditDetails['actions']['before_nodes'] ?? null)
+                && is_array($actionAuditDetails['actions']['after_nodes'] ?? null),
+            'manual action edit should audit labels/nodes as source=manual, got '
+                . var_export(array($actionAuditRows, $actionAuditDetails), true)
         );
 
         // Action search facet works via node filter (taxonomy only).
@@ -465,6 +507,23 @@ function test_libraryapi()
         test_assert(
             ($freshPeopleAsset['people'] ?? null) === $expectedPeople,
             'edited people should persist in asset(), got ' . var_export($freshPeopleAsset['people'] ?? null, true)
+        );
+        $peopleAuditRows = ps_query(
+            "SELECT * FROM hmcc_audit
+              WHERE action = 'item.manual_metadata' AND object_type = 'resource' AND object_id = ?
+              ORDER BY id DESC LIMIT 1",
+            array('i', $ref)
+        );
+        $peopleAuditDetails = count($peopleAuditRows) === 1
+            ? json_decode((string) ($peopleAuditRows[0]['details_json'] ?? ''), true)
+            : null;
+        test_assert(
+            is_array($peopleAuditDetails)
+                && in_array('people', $peopleAuditDetails['changed_fields'] ?? array(), true)
+                && ($peopleAuditDetails['people']['after'] ?? null) === $expectedPeople
+                && is_array($peopleAuditDetails['people']['before'] ?? null),
+            'manual people edit should append item.manual_metadata audit with before/after, got '
+                . var_export(array($peopleAuditRows, $peopleAuditDetails), true)
         );
         $aliceSearch = \Hmcc\Library::search(array('person' => $alice), 1, 10);
         $aliceItem = null;
@@ -1004,6 +1063,14 @@ function hmcc_library_test_cleanup(array $fixtures, $savedConfig, $savedActionGl
         ps_query('DELETE FROM user_collection WHERE user = ?', array('i', $userId));
         ps_query('DELETE FROM resource_custom_access WHERE user = ?', array('i', $userId));
         ps_query('DELETE FROM user WHERE ref = ?', array('i', $userId));
+    }
+
+    // Delete manual-metadata audit rows created by this test only (R17).
+    if (array_key_exists('audit_max', $fixtures)) {
+        ps_query(
+            'DELETE FROM hmcc_audit WHERE id > ? AND object_type = ? AND object_id > 0',
+            array('i', (int) $fixtures['audit_max'], 's', 'resource')
+        );
     }
 
     $GLOBALS['get_resource_data_cache'] = array();
