@@ -1,5 +1,6 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { BootstrapCapabilities, BootstrapData } from './lib/api';
+import LibraryPage from './pages/LibraryPage';
 
 export interface NavItem {
   id: string;
@@ -20,6 +21,17 @@ export function buildNavItems(capabilities: BootstrapCapabilities): NavItem[] {
   return items;
 }
 
+function routeFromHash(): string {
+  if (typeof window === 'undefined') {
+    return 'library';
+  }
+  const hash = window.location.hash.replace(/^#/, '');
+  if (hash === 'library' || hash === 'review' || hash === 'people' || hash === 'actions') {
+    return hash;
+  }
+  return 'library';
+}
+
 interface AppProps {
   bootstrap?: BootstrapData | null;
 }
@@ -33,6 +45,15 @@ export default function App({ bootstrap = null }: AppProps) {
   };
   const navItems = useMemo(() => buildNavItems(capabilities), [capabilities]);
   const user = bootstrap?.user;
+  const [route, setRoute] = useState<string>(() => routeFromHash());
+
+  useEffect(() => {
+    function onHashChange() {
+      setRoute(routeFromHash());
+    }
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
 
   return (
     <div className="hmcc-shell">
@@ -44,13 +65,21 @@ export default function App({ bootstrap = null }: AppProps) {
       </header>
       <nav className="hmcc-nav" aria-label="Primary">
         {navItems.map((item) => (
-          <a key={item.id} className="hmcc-nav-item" href={`#${item.id}`}>
+          <a
+            key={item.id}
+            className={`hmcc-nav-item${route === item.id ? ' hmcc-nav-item-active' : ''}`}
+            href={`#${item.id}`}
+          >
             {item.label}
           </a>
         ))}
       </nav>
       <main className="hmcc-main">
-        <p className="hmcc-placeholder">Select a workspace.</p>
+        {route === 'library' && capabilities.library ? (
+          <LibraryPage bootstrap={bootstrap} />
+        ) : (
+          <p className="hmcc-placeholder">Select a workspace.</p>
+        )}
       </main>
     </div>
   );

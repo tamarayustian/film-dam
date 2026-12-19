@@ -13,6 +13,8 @@
 
 namespace Hmcc;
 
+require_once __DIR__ . '/Library.php';
+
 class ApiException extends \RuntimeException
 {
     /** HTTP status to return to the client. */
@@ -124,6 +126,9 @@ class Api
             return;
         }
         self::register('bootstrap', array(self::class, 'bootstrap'));
+        self::register('library.search', array(self::class, 'librarySearch'));
+        self::register('library.asset', array(self::class, 'libraryAsset'));
+        self::register('library.update_meta', array(self::class, 'libraryUpdateMeta'), true);
     }
 
     /**
@@ -133,10 +138,72 @@ class Api
      */
     private static function bootstrap(array $input): array
     {
+        self::requireAuthenticated();
+        return self::bootstrapData();
+    }
+
+    private static function requireAuthenticated(): void
+    {
         if (!Auth::isAuthenticated()) {
             self::error('unauthenticated', 'Authentication required', 401);
         }
-        return self::bootstrapData();
+    }
+
+    /**
+     * `library.search` action. Accepts nested `filters` and/or top-level
+     * filter keys, plus `page` and `per_page`.
+     */
+    private static function librarySearch(array $input): array
+    {
+        self::requireAuthenticated();
+
+        $filters = isset($input['filters']) && is_array($input['filters'])
+            ? $input['filters']
+            : array();
+        // Top-level `action` is the API route name, so only flattened
+        // filter keys other than `action` are copied. The action-label filter
+        // must be passed as filters.action.
+        foreach (array('q', 'event_id', 'person', 'media_type', 'sort') as $key) {
+            if (!array_key_exists($key, $filters) && array_key_exists($key, $input)) {
+                $filters[$key] = $input[$key];
+            }
+        }
+
+        $page = isset($input['page']) && is_numeric($input['page']) ? (int) $input['page'] : 1;
+        $perPage = isset($input['per_page']) && is_numeric($input['per_page'])
+            ? (int) $input['per_page']
+            : Library::DEFAULT_PER_PAGE;
+
+        return Library::search($filters, $page, $perPage);
+    }
+
+    /**
+     * `library.asset` action: fetch one readable asset by resource ref.
+     */
+    private static function libraryAsset(array $input): array
+    {
+        self::requireAuthenticated();
+        $ref = isset($input['ref']) && is_numeric($input['ref']) ? (int) $input['ref'] : 0;
+        return Library::asset($ref);
+    }
+
+    /**
+     * `library.update_meta` mutation: accepts nested `patch` and/or top-level
+     * title/actions/people values.
+     */
+    private static function libraryUpdateMeta(array $input): array
+    {
+        self::requireAuthenticated();
+        $ref = isset($input['ref']) && is_numeric($input['ref']) ? (int) $input['ref'] : 0;
+
+        $patch = isset($input['patch']) && is_array($input['patch']) ? $input['patch'] : array();
+        foreach (array('title', 'actions', 'people') as $key) {
+            if (!array_key_exists($key, $patch) && array_key_exists($key, $input)) {
+                $patch[$key] = $input[$key];
+            }
+        }
+
+        return Library::updateMeta($ref, $patch);
     }
 
     /**
@@ -145,10 +212,10 @@ class Api
     private static function fieldIds(): array
     {
         return array(
-            'person_field' => (int) ($GLOBALS['hmcc_person_field'] ?? 0),
-            'action_field' => (int) ($GLOBALS['hmcc_action_field'] ?? 0),
-            'view_title_field' => (int) ($GLOBALS['hmcc_view_title_field'] ?? 0),
-            'filename_field' => (int) ($GLOBALS['hmcc_filename_field'] ?? 0),
+            'person_field' => Library::configInt('hmcc_person_field', 0),
+            'action_field' => Library::configInt('hmcc_action_field', 0),
+            'view_title_field' => Library::configInt('hmcc_view_title_field', 0),
+            'filename_field' => Library::configInt('hmcc_filename_field', 0),
         );
     }
 }
