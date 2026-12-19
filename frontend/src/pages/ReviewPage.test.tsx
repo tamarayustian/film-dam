@@ -1270,4 +1270,58 @@ describe('ReviewPage', () => {
       );
     expect(mutationActions).toHaveLength(0);
   });
+
+  it('keeps Complete review disabled while items load and after an items load error', async () => {
+    const harness = createHarness();
+    let rejectFirstList: ((error: unknown) => void) | null = null;
+    let firstList = true;
+    mockedApiCall.mockImplementation(async (action, input) => {
+      if (action === 'review.items.list' && firstList) {
+        firstList = false;
+        return new Promise<ReviewListResponse>((_resolve, reject) => {
+          rejectFirstList = reject;
+        });
+      }
+      return harness.handler(action, input);
+    });
+    render(<ReviewPage bootstrap={bootstrap} eventId={7} batchId={55} />);
+
+    await screen.findByRole('button', { name: /Camera A/i });
+    await waitFor(() => expect(rejectFirstList).not.toBeNull());
+    const completeButton = () => screen.getByRole('button', { name: 'Complete review' });
+    expect(completeButton()).toBeDisabled();
+
+    await act(async () => {
+      rejectFirstList?.(new Error('Items failed'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(await screen.findByRole('alert')).toHaveTextContent(/items failed/i);
+    await waitFor(() => expect(screen.queryByText(/loading review/i)).not.toBeInTheDocument());
+    expect(completeButton()).toBeDisabled();
+    expect(mockedApiCall).not.toHaveBeenCalledWith('review.batches.complete', expect.anything());
+  });
+
+  it('enables Upload card on an open event with no batches or items', async () => {
+    const harness = createHarness({
+      event: makeEvent({
+        status: 'collecting',
+        batch_count: 0,
+        item_count: 0,
+        pending_count: 0,
+        keep_count: 0,
+        reject_count: 0,
+      }),
+      batches: [],
+      items: [],
+    });
+    renderReview(harness, { eventId: 7 });
+    expect(await screen.findByText(/no items/i)).toBeInTheDocument();
+
+    const uploadButton = screen.getByRole('button', { name: 'Upload card' });
+    await waitFor(() => expect(uploadButton).toBeEnabled());
+    fireEvent.click(uploadButton);
+    const dialog = await screen.findByRole('dialog', { name: /upload card/i });
+    expect(within(dialog).getByLabelText(/event/i)).toHaveValue('7');
+  });
 });

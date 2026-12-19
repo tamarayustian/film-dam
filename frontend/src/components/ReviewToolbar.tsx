@@ -241,9 +241,9 @@ export default function ReviewToolbar({
         {showDecisionControls && selectedItem ? (
           <div className="hmcc-review-decision-controls">
             <label className="hmcc-field hmcc-review-reason">
-              <span>Reason (optional)</span>
+              <span>Reason for Keep / Reject (optional)</span>
               <select
-                aria-label="Reason (optional)"
+                aria-label="Reason for Keep / Reject (optional)"
                 value={reason}
                 disabled={saving}
                 onChange={(event) => onReasonChange(event.target.value as ReviewReason | '')}

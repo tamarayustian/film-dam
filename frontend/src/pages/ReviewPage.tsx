@@ -537,9 +537,10 @@ export default function ReviewPage({
     effectiveEventStatus !== '' && !['collecting', 'reviewing', 'ready'].includes(effectiveEventStatus);
   const selectedBatchOpen =
     selectedBatch != null && selectedBatch.status !== 'reviewed' && selectedBatch.status !== 'void';
+  const scopeReady = selectedEventId != null && !itemsLoading && itemsError === null;
   const defaultScopeDecidable =
     reviewAllowed && selectedBatch != null && selectedBatchOpen && !eventLocked;
-  const scopeDecidable = scopeCanDecide ?? defaultScopeDecidable;
+  const scopeDecidable = scopeReady && (scopeCanDecide ?? defaultScopeDecidable);
   const cardsClosed =
     Boolean(selectedEvent?.cards_closed_at) || Boolean(eventDetail?.cards_closed_at);
   const uploadEventOpen =
@@ -547,16 +548,24 @@ export default function ReviewPage({
   const selectedBatchWritable =
     selectedBatchId == null || (selectedBatch != null && selectedBatchOpen);
   const uploadAllowed =
-    reviewAllowed && uploadEventOpen && selectedBatchWritable && scopeDecidable;
+    reviewAllowed &&
+    uploadEventOpen &&
+    (selectedBatchId == null
+      ? scopeCanDecide !== false
+      : selectedBatchWritable && scopeDecidable);
   let uploadDisabledReason: string | undefined;
-  if (!uploadEventOpen) {
-    uploadDisabledReason = cardsClosed
-      ? 'Cards are closed for this event.'
-      : 'Uploads are only available while an event is collecting or reviewing.';
-  } else if (!selectedBatchWritable) {
-    uploadDisabledReason = 'The selected batch is locked and cannot accept uploads.';
-  } else if (!scopeDecidable) {
-    uploadDisabledReason = 'You do not have permission to upload in this context.';
+  if (!uploadAllowed) {
+    if (!uploadEventOpen) {
+      uploadDisabledReason = cardsClosed
+        ? 'Cards are closed for this event.'
+        : 'Uploads are only available while an event is collecting or reviewing.';
+    } else if (selectedBatchId != null && !selectedBatchWritable) {
+      uploadDisabledReason = 'The selected batch is locked and cannot accept uploads.';
+    } else if (selectedBatchId != null && !scopeReady) {
+      uploadDisabledReason = 'Waiting for review items to load before uploading.';
+    } else {
+      uploadDisabledReason = 'You do not have permission to upload in this context.';
+    }
   }
 
   const uploadEvents = useMemo(() => {
@@ -593,6 +602,10 @@ export default function ReviewPage({
     completeDisabledReason = 'This batch has been voided.';
   } else if (eventLocked) {
     completeDisabledReason = 'This event is locked.';
+  } else if (!scopeReady) {
+    completeDisabledReason = itemsLoading
+      ? 'Review items are still loading.'
+      : 'Review items could not be loaded.';
   } else if (!scopeDecidable) {
     completeDisabledReason = 'You cannot complete review for this batch.';
   } else if (counts.blocking > 0) {
@@ -819,6 +832,7 @@ export default function ReviewPage({
     setSelectedResourceId(item.resource_id);
     setSavingId(item.resource_id);
     setNotice(null);
+    setReason('');
     setItems((current) =>
       current.map((candidate) =>
         candidate.resource_id === item.resource_id
