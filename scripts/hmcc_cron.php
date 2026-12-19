@@ -21,11 +21,11 @@
  *
  * Environment overrides:
  *   HMCC_RS_ROOT      ResourceSpace docroot (default /var/www/resourcespace)
- *   HMCC_CRON_USER    ResourceSpace admin user ref for cron context (default 1)
+ *   HMCC_CRON_USER    ResourceSpace admin user ref (default: first admin-group user, else 1)
  */
 
 $rsRoot = getenv('HMCC_RS_ROOT') ?: '/var/www/resourcespace';
-$cronUserRef = (int) (getenv('HMCC_CRON_USER') ?: 1);
+$cronUserRef = (int) (getenv('HMCC_CRON_USER') ?: 0);
 
 if (!is_file($rsRoot . '/include/boot.php')) {
     fwrite(STDERR, "hmcc_cron: ResourceSpace boot.php not found under $rsRoot\n");
@@ -35,6 +35,22 @@ if (!is_file($rsRoot . '/include/boot.php')) {
 $suppress_headers = true;
 require $rsRoot . '/include/boot.php';
 include_plugin_config('hmcc_workspace');
+
+if ($cronUserRef <= 0 && function_exists('ps_query')) {
+    $adminRows = ps_query(
+        "SELECT u.ref AS `value`
+           FROM `user` u
+           JOIN usergroup g ON g.ref = u.usergroup
+          WHERE FIND_IN_SET('a', REPLACE(COALESCE(g.permissions, ''), ' ', '')) > 0
+          ORDER BY u.ref ASC
+          LIMIT 1",
+        array()
+    );
+    $cronUserRef = (int) ($adminRows[0]['value'] ?? 0);
+}
+if ($cronUserRef <= 0) {
+    $cronUserRef = 1;
+}
 
 $cronUser = get_user($cronUserRef);
 if (!is_array($cronUser) || empty($cronUser['ref'])) {

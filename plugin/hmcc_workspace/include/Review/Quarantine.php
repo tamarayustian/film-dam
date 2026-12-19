@@ -3,15 +3,17 @@
  * HMCC quarantine purge service (scheduled/cron only).
  *
  * purgeExpired() permanently removes ONLY human-rejected items that:
- *  - are in the configured _Quarantine collection,
  *  - have quarantined_at/purge_after set with purge_after <= now,
  *  - belong to a batch in 'reviewed' and an event in 'finalized' status
- *    (reopened/cancelled/other events are never purged).
+ *    (reopened/cancelled/other events/void batches are never purged).
  *
- * Deletion uses ResourceSpace core delete_resource() with admin context and
- * verifies the resource is gone before cleaning related plugin rows. Audit
- * rows (hmcc_audit) are append-only and always preserved; the purge itself
- * appends quarantine.purge audit rows with pre-delete resource info.
+ * Eligibility is selected from plugin row/event/batch state, not live
+ * collection membership: core delete_resource() itself removes
+ * collection_resource rows, and an externally deleted resource must still be
+ * cleaned up and audited. Core deletion uses delete_resource() with admin
+ * context and is verified. Post-delete plugin cleanup, audit and item removal
+ * happen atomically in one transaction so a failure after core deletion leaves
+ * the item selectable on retry and eventually audited exactly once.
  */
 
 namespace Hmcc\Review;
@@ -29,9 +31,21 @@ class Quarantine
 {
     private static bool $internalDelete = false;
 
+    /** @var callable|null Test-only hook run after post-delete cleanup and before audit inside the cleanup transaction. */
+    private static $afterDeleteHook = null;
+
     public static function isInternalDelete(): bool
     {
         return self::$internalDelete;
+    }
+
+    /**
+     * Test-only hook (pass null to clear). Lets tests inject a failure after
+     * core delete_resource() succeeded to verify retry recovery/audit-once.
+     */
+    public static function setAfterDeleteHook(?callable $hook): void
+    {
+        self::$afterDeleteHook = $hook;
     }
 
     public static function purgeExpired(?string $now = null): int
@@ -40,13 +54,21 @@ class Quarantine
             Api::error('forbidden', 'You do not have permission to perform this action', 403);
         }
 
-        $nowValue = $now === null || trim($now) === '' ? date('Y-m-d H:i:s') : trim($now);
-        if (!preg_match('/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/', $nowValue)) {
-            Api::error('invalid_now', 'now must be YYYY-MM-DD HH:MM:SS', 400);
+        $dbNow = (string) ps_value('SELECT NOW() AS `value`', array(), '');
+        if ($dbNow === '') {
+            $dbNow = date('Y-m-d H:i:s');
         }
-        $dt = \DateTime::createFromFormat('!Y-m-d H:i:s', $nowValue);
-        if ($dt === false || $dt->format('Y-m-d H:i:s') !== $nowValue) {
-            Api::error('invalid_now', 'now must be a valid YYYY-MM-DD HH:MM:SS timestamp', 400);
+        if ($now === null || trim($now) === '') {
+            $nowValue = $dbNow;
+        } else {
+            $nowValue = trim($now);
+            if (!preg_match('/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/', $nowValue)) {
+                Api::error('invalid_now', 'now must be YYYY-MM-DD HH:MM:SS', 400);
+            }
+            $dt = \DateTime::createFromFormat('!Y-m-d H:i:s', $nowValue);
+            if ($dt === false || $dt->format('Y-m-d H:i:s') !== $nowValue) {
+                Api::error('invalid_now', 'now must be a valid YYYY-MM-DD HH:MM:SS timestamp', 400);
+            }
         }
 
         $quarantineId = Library::configInt('hmcc_quarantine_collection_id', 0);
@@ -66,7 +88,6 @@ class Quarantine
                FROM hmcc_item i
                JOIN hmcc_event e ON e.id = i.event_id
                JOIN hmcc_batch b ON b.id = i.batch_id
-               JOIN collection_resource cr ON cr.resource = i.resource_id AND cr.collection = ?
               WHERE i.review_state = 'reject'
                 AND i.quarantined_at IS NOT NULL
                 AND i.purge_after IS NOT NULL
@@ -74,63 +95,76 @@ class Quarantine
                 AND e.status = 'finalized'
                 AND b.status = 'reviewed'
               ORDER BY i.purge_after ASC, i.id ASC",
-            array('i', $quarantineId, 's', $nowValue)
+            array('s', $nowValue)
         );
 
         // Ensure core ResourceSpace delete/filesystem operations run with admin
-        // context even if a non-admin capability holder invoked the service.
+        // context (configured cron user or a real admin group user).
+        $adminUserId = self::resolveAdminUserId();
         $switchedToAdmin = false;
-        if ($actorUserId !== 1) {
-            setup_user(get_user(1));
-            $switchedToAdmin = true;
+        if ($actorUserId !== $adminUserId) {
+            $adminUser = get_user($adminUserId);
+            if (is_array($adminUser) && !empty($adminUser['ref'])) {
+                setup_user($adminUser);
+                $switchedToAdmin = true;
+            }
         }
 
         $purged = 0;
         try {
             foreach ($rows as $row) {
-                $itemId = (int) $row['id'];
-                $resourceId = (int) $row['resource_id'];
-                $eventId = (int) $row['event_id'];
-                $before = array(
-                    'item_id' => $itemId,
-                    'resource_id' => $resourceId,
-                    'event_id' => $eventId,
-                    'batch_id' => (int) $row['batch_id'],
-                    'card_label' => (string) ($row['card_label'] ?? ''),
-                    'event_name' => (string) ($row['event_name'] ?? ''),
-                    'event_date' => (string) ($row['event_date'] ?? ''),
-                    'original_filename' => (string) ($row['original_filename'] ?? ''),
-                    'final_filename' => $row['final_filename'] !== null ? (string) $row['final_filename'] : null,
-                    'quarantined_at' => $row['quarantined_at'] ?? null,
-                    'purge_after' => $row['purge_after'] ?? null,
-                );
+                try {
+                    $itemId = (int) $row['id'];
+                    $resourceId = (int) $row['resource_id'];
+                    $before = array(
+                        'item_id' => $itemId,
+                        'resource_id' => $resourceId,
+                        'event_id' => (int) $row['event_id'],
+                        'batch_id' => (int) $row['batch_id'],
+                        'card_label' => (string) ($row['card_label'] ?? ''),
+                        'event_name' => (string) ($row['event_name'] ?? ''),
+                        'event_date' => (string) ($row['event_date'] ?? ''),
+                        'original_filename' => (string) ($row['original_filename'] ?? ''),
+                        'final_filename' => $row['final_filename'] !== null ? (string) $row['final_filename'] : null,
+                        'quarantined_at' => $row['quarantined_at'] ?? null,
+                        'purge_after' => $row['purge_after'] ?? null,
+                    );
 
-                $resourceData = get_resource_data($resourceId, false);
-                $resourceExisted = is_array($resourceData) && !empty($resourceData);
-                if ($resourceExisted) {
-                    $before['resource_title'] = (string) ($resourceData['title'] ?? '');
-                    $before['file_extension'] = (string) ($resourceData['file_extension'] ?? '');
-                    $deleted = self::deleteResourcePermanently($resourceId);
-                    if (!$deleted) {
-                        error_log('HMCC quarantine purge failed for resource ' . $resourceId . ' (item ' . $itemId . ')');
-                        continue;
+                    $resourceData = get_resource_data($resourceId, false);
+                    $resourceExisted = is_array($resourceData) && !empty($resourceData);
+                    $before['resource_existed_before_purge'] = $resourceExisted;
+                    $before['resource_title'] = $resourceExisted ? (string) ($resourceData['title'] ?? '') : null;
+                    $before['file_extension'] = $resourceExisted ? (string) ($resourceData['file_extension'] ?? '') : null;
+
+                    if ($resourceExisted) {
+                        $deleted = self::deleteResourcePermanently($resourceId);
+                        if (!$deleted) {
+                            error_log(
+                                'HMCC quarantine purge failed for resource ' . $resourceId . ' (item ' . $itemId . ')'
+                            );
+                            continue;
+                        }
                     }
+
+                    $auditActor = $actorUserId > 0 ? $actorUserId : $adminUserId;
+                    $committed = self::finalizePurgeItem(
+                        $row,
+                        $before,
+                        $resourceExisted,
+                        $nowValue,
+                        $auditActor
+                    );
+                    if ($committed) {
+                        $purged++;
+                    }
+                } catch (\Throwable $e) {
+                    // Keep the item selectable for the next cron retry; core
+                    // deletion may already have occurred, which is recoverable.
+                    error_log(
+                        'HMCC quarantine purge post-delete step failed for item '
+                        . (int) ($row['id'] ?? 0) . ': ' . $e->getMessage()
+                    );
                 }
-
-                // Core resource is gone (or was already missing): clean plugin rows.
-                ps_query('DELETE FROM hmcc_duplicate_member WHERE item_id = ?', array('i', $itemId));
-                ps_query('DELETE FROM hmcc_face_observation WHERE resource_id = ?', array('i', $resourceId));
-                ps_query('DELETE FROM hmcc_face_cluster_member WHERE resource_id = ?', array('i', $resourceId));
-                ps_query('DELETE FROM hmcc_action_suggestion WHERE resource_id = ?', array('i', $resourceId));
-                ps_query('DELETE FROM hmcc_item WHERE id = ?', array('i', $itemId));
-
-                $auditActor = $actorUserId > 0 ? $actorUserId : 1;
-                Events::audit($auditActor, 'quarantine.purge', 'item', $itemId, $eventId, array_merge($before, array(
-                    'resource_deleted' => $resourceExisted,
-                    'resource_already_missing' => !$resourceExisted,
-                    'purged_at' => date('Y-m-d H:i:s'),
-                )));
-                $purged++;
             }
         } finally {
             if ($switchedToAdmin) {
@@ -145,6 +179,108 @@ class Quarantine
         }
 
         return $purged;
+    }
+
+    /**
+     * Atomically clean plugin rows, append the quarantine.purge audit and
+     * delete the hmcc_item row. If any step fails the transaction rolls back,
+     * leaving the item selectable on retry (resource may already be gone).
+     */
+    private static function finalizePurgeItem(
+        array $row,
+        array $before,
+        bool $resourceExisted,
+        string $nowValue,
+        int $auditActor
+    ): bool {
+        $itemId = (int) $row['id'];
+        $resourceId = (int) $row['resource_id'];
+
+        return self::runInTransaction('hmcc_quarantine_purge', function () use (
+            $row,
+            $itemId,
+            $resourceId,
+            $before,
+            $resourceExisted,
+            $nowValue,
+            $auditActor
+        ): bool {
+            $freshRows = ps_query('SELECT * FROM hmcc_item WHERE id = ? FOR UPDATE', array('i', $itemId));
+            if (count($freshRows) === 0) {
+                return false; // Already completed by another run.
+            }
+            $item = $freshRows[0];
+            if ((string) ($item['review_state'] ?? '') !== 'reject'
+                || ($item['quarantined_at'] ?? null) === null
+                || ($item['purge_after'] ?? null) === null
+                || strtotime((string) $item['purge_after']) === false
+                || strtotime((string) $item['purge_after']) > strtotime($nowValue)
+            ) {
+                return false;
+            }
+            $stateRows = ps_query(
+                'SELECT e.status AS event_status, b.status AS batch_status
+                   FROM hmcc_event e
+                   JOIN hmcc_batch b ON b.id = ?
+                  WHERE e.id = ?',
+                array('i', (int) $item['batch_id'], 'i', (int) $item['event_id'])
+            );
+            if (count($stateRows) === 0
+                || (string) ($stateRows[0]['event_status'] ?? '') !== 'finalized'
+                || (string) ($stateRows[0]['batch_status'] ?? '') !== 'reviewed'
+            ) {
+                return false;
+            }
+
+            ps_query('DELETE FROM hmcc_duplicate_member WHERE item_id = ?', array('i', $itemId));
+            ps_query('DELETE FROM hmcc_face_observation WHERE resource_id = ?', array('i', $resourceId));
+            ps_query('DELETE FROM hmcc_face_cluster_member WHERE resource_id = ?', array('i', $resourceId));
+            ps_query('DELETE FROM hmcc_action_suggestion WHERE resource_id = ?', array('i', $resourceId));
+
+            if (self::$afterDeleteHook !== null) {
+                $hook = self::$afterDeleteHook;
+                $hook($row);
+            }
+
+            $purgedAt = (string) ps_value('SELECT NOW() AS `value`', array(), '');
+            $details = array_merge($before, array(
+                'item_id' => $itemId,
+                'resource_id' => $resourceId,
+                'event_id' => (int) $item['event_id'],
+                'batch_id' => (int) $item['batch_id'],
+                'resource_existed_before_purge' => $resourceExisted,
+                'resource_deleted' => $resourceExisted,
+                'resource_missing' => !$resourceExisted,
+                'purged_at' => $purgedAt !== '' ? $purgedAt : $nowValue,
+            ));
+            Events::audit($auditActor, 'quarantine.purge', 'item', $itemId, (int) $item['event_id'], $details);
+            ps_query('DELETE FROM hmcc_item WHERE id = ?', array('i', $itemId));
+            return true;
+        });
+    }
+
+    private static function resolveAdminUserId(): int
+    {
+        $env = getenv('HMCC_CRON_USER');
+        if (is_string($env) && preg_match('/^\d+$/', trim($env)) && (int) trim($env) > 0) {
+            $configured = get_user((int) trim($env));
+            if (is_array($configured) && !empty($configured['ref'])) {
+                return (int) $configured['ref'];
+            }
+        }
+        $rows = ps_query(
+            "SELECT u.ref AS `value`
+               FROM `user` u
+               JOIN usergroup g ON g.ref = u.usergroup
+              WHERE FIND_IN_SET('a', REPLACE(COALESCE(g.permissions, ''), ' ', '')) > 0
+              ORDER BY u.ref ASC
+              LIMIT 1",
+            array()
+        );
+        if (count($rows) > 0 && (int) ($rows[0]['value'] ?? 0) > 0) {
+            return (int) $rows[0]['value'];
+        }
+        return 1;
     }
 
     private static function deleteResourcePermanently(int $resourceId): bool
@@ -180,5 +316,60 @@ class Quarantine
             return false;
         }
         return true;
+    }
+
+    /**
+     * @template T
+     * @param callable():T $callback
+     * @return T
+     */
+    private static function runInTransaction(string $name, callable $callback)
+    {
+        $useCoreTransactions = !empty($GLOBALS['use_db_transaction']) && function_exists('db_begin_transaction');
+        $previousFlag = $GLOBALS['sql_transaction_in_progress'] ?? null;
+        $previousUseError = $GLOBALS['use_error_exception'] ?? false;
+        $GLOBALS['use_error_exception'] = true;
+
+        if ($useCoreTransactions) {
+            if (!db_begin_transaction($name)) {
+                $GLOBALS['use_error_exception'] = $previousUseError;
+                Api::error('transaction_failed', 'Could not start a database transaction', 500);
+            }
+        } else {
+            $GLOBALS['sql_transaction_in_progress'] = true;
+            ps_query('START TRANSACTION', array(), '', -1, false, 0);
+        }
+
+        try {
+            $result = $callback();
+            if ($useCoreTransactions) {
+                if (!db_end_transaction($name)) {
+                    Api::error('transaction_failed', 'Could not commit the database transaction', 500);
+                }
+            } else {
+                ps_query('COMMIT', array(), '', -1, false, 0);
+            }
+            return $result;
+        } catch (\Throwable $e) {
+            try {
+                if ($useCoreTransactions) {
+                    db_rollback_transaction($name);
+                } else {
+                    ps_query('ROLLBACK', array(), '', -1, false, 0);
+                }
+            } catch (\Throwable $ignore) {
+                // Preserve the original failure.
+            }
+            throw $e;
+        } finally {
+            $GLOBALS['use_error_exception'] = $previousUseError;
+            if (!$useCoreTransactions) {
+                if ($previousFlag === null) {
+                    unset($GLOBALS['sql_transaction_in_progress']);
+                } else {
+                    $GLOBALS['sql_transaction_in_progress'] = $previousFlag;
+                }
+            }
+        }
     }
 }

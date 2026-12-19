@@ -142,6 +142,56 @@ function test_finalizer()
                 array('expected_updated_at' => $updatedAt)
             );
         };
+        $createFinalizedEvent = static function (string $eventName, string $eventDate, bool $withReject) use (
+            $leadUser,
+            $reviewerUser,
+            $upload,
+            $seedItem,
+            $decide,
+            &$fixtures
+        ): array {
+            setup_user(get_user($leadUser));
+            $ev = \Hmcc\Review\Events::create($leadUser, $eventDate, $eventName);
+            $eventId = (int) ($ev['id'] ?? 0);
+            $fixtures['events'][] = $eventId;
+            setup_user(get_user($reviewerUser));
+            $batch = \Hmcc\Review\Events::createBatch($eventId, 'Card One', $reviewerUser, 0);
+            $batchId = (int) ($batch['id'] ?? 0);
+            $keep = $upload($batchId, 'KEEP.jpg');
+            $keepItemId = (int) $keep['id'];
+            $keepRes = (int) $keep['resource_id'];
+            $seedItem($keepItemId, $eventDate . ' 09:00:00');
+            $reject = null;
+            if ($withReject) {
+                $reject = $upload($batchId, 'REJECT.jpg');
+                $seedItem((int) $reject['id'], $eventDate . ' 09:01:00');
+            }
+            setup_user(get_user($leadUser));
+            \Hmcc\Review\Events::closeCards($eventId, $leadUser);
+            \Hmcc\Review\Uploader::closeBatch($batchId, $leadUser);
+            setup_user(get_user($reviewerUser));
+            $decide($keepRes, 'keep', $reviewerUser);
+            if ($withReject) {
+                $decide((int) $reject['resource_id'], 'reject', $reviewerUser);
+            }
+            \Hmcc\Review\ReviewService::completeBatch($batchId, $reviewerUser);
+            setup_user(get_user($leadUser));
+            $fin = \Hmcc\Review\Finalizer::finalize($eventId, $leadUser);
+            $finalId = (int) ($fin['final_collection_id'] ?? 0);
+            if ($finalId > 0) {
+                $fixtures['collections'][] = $finalId;
+            }
+            return array(
+                'event_id' => $eventId,
+                'batch_id' => $batchId,
+                'keep_item_id' => $keepItemId,
+                'keep_resource_id' => $keepRes,
+                'reject_item_id' => $withReject ? (int) $reject['id'] : 0,
+                'reject_resource_id' => $withReject ? (int) $reject['resource_id'] : 0,
+                'final_collection_id' => $finalId,
+                'summary' => $fin,
+            );
+        };
 
         // Main event: 2 batches, 4 items (3 keep incl. same-second tie-break, 1 reject).
         setup_user(get_user($leadUser));
@@ -418,8 +468,9 @@ function test_finalizer()
                 && (int) ($evRow['finalized_by'] ?? 0) === $leadUser
                 && ($evRow['finalized_at'] ?? null) !== null
                 && (int) ($evRow['final_collection_id'] ?? 0) === $finalId
+                && ($evRow['quarantine_deadline'] ?? null) !== null
                 && (int) ($evRow['reopen_count'] ?? -1) === 0,
-            'event row should be finalized with collection/finalizer fields, got ' . var_export($evRow, true)
+            'event row should be finalized with collection/finalizer/deadline fields, got ' . var_export($evRow, true)
         );
 
         // Expected deterministic names (same-second A2 before A1, then B1).
@@ -496,6 +547,21 @@ function test_finalizer()
             $qTs >= $beforeFinalize - 2 && $qTs <= $afterFinalize + 5
                 && ($pTs - $qTs) === 30 * 86400,
             'rejected purge_after should be planted_at + 30 days, got ' . var_export(array($quarantinedAt, $purgeAfter), true)
+        );
+        test_assert(
+            ($evRow['quarantine_deadline'] ?? null) === (string) $purgeAfter
+                && ($summary['quarantine_deadline'] ?? null) === (string) $purgeAfter,
+            'event quarantine_deadline should equal earliest rejected purge_after, got event='
+                . var_export($evRow['quarantine_deadline'] ?? null, true)
+                . ' summary=' . var_export($summary['quarantine_deadline'] ?? null, true)
+                . ' item=' . var_export($purgeAfter, true)
+        );
+        $mainEventView = \Hmcc\Review\Events::get($mainEventId);
+        test_assert(
+            array_key_exists('quarantine_deadline', $mainEventView)
+                && ($mainEventView['quarantine_deadline'] ?? null) === (string) $purgeAfter
+                && ($mainEventView['earliest_purge_after'] ?? null) === (string) $purgeAfter,
+            'Events::get should expose quarantine_deadline/earliest_purge_after, got ' . var_export($mainEventView, true)
         );
 
         // Audit event.finalize with before/after filenames + collection info.
@@ -758,6 +824,18 @@ function test_finalizer()
         $a1Q = strtotime((string) ($rowsAfter[$a1Id]['quarantined_at'] ?? ''));
         $a1P = strtotime((string) ($rowsAfter[$a1Id]['purge_after'] ?? ''));
         test_assert($a1P - $a1Q === 30 * 86400, 'newly rejected A1 should get +30d purge_after');
+        $a1PurgeAfterAfterRefinalize = (string) ($rowsAfter[$a1Id]['purge_after'] ?? '');
+        $evDeadlineAfterRefinalize = (string) ps_value(
+            'SELECT quarantine_deadline AS `value` FROM hmcc_event WHERE id = ?',
+            array('i', $mainEventId),
+            ''
+        );
+        test_assert(
+            $evDeadlineAfterRefinalize === $a1PurgeAfterAfterRefinalize
+                && ($refinalize['quarantine_deadline'] ?? null) === $a1PurgeAfterAfterRefinalize,
+            're-finalize should update quarantine_deadline to the earliest remaining rejected item, got '
+                . var_export($evDeadlineAfterRefinalize, true) . ' expected ' . var_export($a1PurgeAfterAfterRefinalize, true)
+        );
         test_assert(
             $a3QuarantineBefore['quarantined_at'] !== null,
             'restored A3 fixture should have had previous quarantine timestamps'
@@ -841,6 +919,9 @@ function test_finalizer()
             ($reopen2['status'] ?? '') === 'reopened' && (int) ($reopen2['reopen_count'] ?? 0) === 2,
             'second reopen before deadline should succeed, got ' . var_export($reopen2, true)
         );
+        // Reject a previously kept item on reopening; its new deadline is
+        // later than existing rejected A1's preserved deadline.
+        $decide($b1Res, 'reject', $leadUser);
         ps_query(
             'UPDATE hmcc_item SET purge_after = DATE_SUB(NOW(), INTERVAL 1 MINUTE) WHERE id = ?',
             array('i', $a1Id)
@@ -863,6 +944,25 @@ function test_finalizer()
         test_assert(
             $preservedPurgeAfter === $pastPurgeAfter,
             're-finalize must preserve existing quarantine purge_after, got ' . $preservedPurgeAfter . ' expected ' . $pastPurgeAfter
+        );
+        $b1AfterThird = ps_query('SELECT * FROM hmcc_item WHERE id = ?', array('i', $b1Id))[0] ?? array();
+        $b1NewPurgeAfter = (string) ($b1AfterThird['purge_after'] ?? '');
+        test_assert(
+            ($b1AfterThird['review_state'] ?? '') === 'reject'
+                && ($b1AfterThird['quarantined_at'] ?? null) !== null
+                && $b1NewPurgeAfter !== ''
+                && strtotime($b1NewPurgeAfter) > strtotime($pastPurgeAfter)
+                && $b1AfterThird['final_sequence'] === null
+                && $b1AfterThird['final_filename'] === null,
+            'newly rejected B1 should get fresh later quarantine deadline/cleared name, got ' . var_export($b1AfterThird, true)
+        );
+        test_assert(
+            (string) ps_value(
+                'SELECT quarantine_deadline AS `value` FROM hmcc_event WHERE id = ?',
+                array('i', $mainEventId),
+                ''
+            ) === $pastPurgeAfter,
+            're-finalize must keep earliest preserved deadline (not later new reject deadline)'
         );
 
         // Seed related plugin rows for rejected A1 and kept A2 to check purge cleanup scope.
@@ -979,8 +1079,259 @@ function test_finalizer()
             ) === $auditBeforePurge,
             'purge must preserve append-only event finalize/reopen audit rows'
         );
+        // B1 (rejected later on reopen) has a later deadline and stays; reopen
+        // is already blocked by the persisted past event deadline.
+        test_assert(
+            is_array(get_resource_data($b1Res))
+                && (int) ps_value('SELECT COUNT(*) AS `value` FROM hmcc_item WHERE id = ?', array('i', $b1Id), 0) === 1,
+            'later-deadline rejected B1 should remain after first purge'
+        );
+        setup_user(get_user($leadUser));
+        hmcc_review_test_expect_error(
+            static function () use ($mainEventId, $leadUser): void {
+                \Hmcc\Review\Finalizer::reopen($mainEventId, $leadUser);
+            },
+            'reopen refused by persisted deadline with later remaining reject',
+            409,
+            'reopen_deadline_passed'
+        );
+        setup_user(get_user(1));
+        $futureNow = date('Y-m-d H:i:s', strtotime('+31 days'));
+        $purgedB1 = \Hmcc\Review\Quarantine::purgeExpired($futureNow);
+        test_assert($purgedB1 === 1, 'future purge should delete remaining expired B1, got ' . $purgedB1);
+        test_assert(
+            (int) ps_value('SELECT COUNT(*) AS `value` FROM resource WHERE ref = ?', array('i', $b1Res), 0) === 0
+                && (int) ps_value('SELECT COUNT(*) AS `value` FROM hmcc_item WHERE id = ?', array('i', $b1Id), 0) === 0,
+            'B1 resource and item should be purged at its deadline'
+        );
+        $allPurgeAudit = ps_query(
+            "SELECT * FROM hmcc_audit WHERE action = 'quarantine.purge' AND event_id = ? ORDER BY id ASC",
+            array('i', $mainEventId)
+        );
+        test_assert(count($allPurgeAudit) === 2, 'two purge audit rows expected after B1 purge, got ' . count($allPurgeAudit));
+        $b1AuditFound = false;
+        foreach ($allPurgeAudit as $row) {
+            $d = json_decode((string) ($row['details_json'] ?? ''), true);
+            if ((int) ($d['item_id'] ?? 0) === $b1Id && (int) ($d['resource_id'] ?? 0) === $b1Res) {
+                $b1AuditFound = true;
+                test_assert(
+                    ($d['resource_deleted'] ?? null) === true
+                        && ($d['resource_missing'] ?? null) === false
+                        && ($d['resource_existed_before_purge'] ?? null) === true,
+                    'normal purge audit should mark resource deleted, got ' . var_export($d, true)
+                );
+            }
+        }
+        test_assert($b1AuditFound, 'B1 quarantine.purge audit row should exist');
+        test_assert(
+            (int) ps_value(
+                "SELECT COUNT(*) AS `value` FROM hmcc_item WHERE event_id = ? AND review_state = 'reject'",
+                array('i', $mainEventId),
+                0
+            ) === 0,
+            'all rejected rows for main event should be purged'
+        );
+        $evAfterAllPurge = \Hmcc\Review\Events::get($mainEventId);
+        test_assert(
+            ($evAfterAllPurge['earliest_purge_after'] ?? null) === null
+                && ($evAfterAllPurge['quarantine_deadline'] ?? null) === $pastPurgeAfter,
+            'Event query should retain persisted deadline when rejected rows are gone, got ' . var_export($evAfterAllPurge, true)
+        );
+        setup_user(get_user($leadUser));
+        hmcc_review_test_expect_error(
+            static function () use ($mainEventId, $leadUser): void {
+                \Hmcc\Review\Finalizer::reopen($mainEventId, $leadUser);
+            },
+            'reopen refused after deadline and all rejected rows purged',
+            409,
+            'reopen_deadline_passed'
+        );
+        test_assert(
+            (string) ps_value('SELECT status AS `value` FROM hmcc_event WHERE id = ?', array('i', $mainEventId), '') === 'finalized',
+            'reopen refusal after purge must leave event finalized'
+        );
+
+        // Event with no rejected items has NULL event deadline and can reopen.
+        $noReject = $createFinalizedEvent('No Reject Event ' . $token, '2031-10-09', false);
+        $nrEventId = (int) $noReject['event_id'];
+        test_assert(
+            (int) ($noReject['summary']['rejected_count'] ?? -1) === 0
+                && array_key_exists('quarantine_deadline', $noReject['summary'])
+                && $noReject['summary']['quarantine_deadline'] === null,
+            'no-reject finalize summary should have rejected_count=0/deadline null, got ' . var_export($noReject['summary'], true)
+        );
+        $nrEv = \Hmcc\Review\Events::get($nrEventId);
+        test_assert(
+            ($nrEv['status'] ?? '') === 'finalized'
+                && array_key_exists('quarantine_deadline', $nrEv)
+                && $nrEv['quarantine_deadline'] === null
+                && array_key_exists('earliest_purge_after', $nrEv)
+                && $nrEv['earliest_purge_after'] === null,
+            'no-reject event deadline should be null, got ' . var_export($nrEv, true)
+        );
+        setup_user(get_user($leadUser));
+        $nrReopen = \Hmcc\Review\Finalizer::reopen($nrEventId, $leadUser);
+        test_assert(
+            ($nrReopen['status'] ?? '') === 'reopened' && (int) ($nrReopen['reopen_count'] ?? 0) === 1,
+            'no-reject event should be reopenable, got ' . var_export($nrReopen, true)
+        );
+        $nrFin = \Hmcc\Review\Finalizer::finalize($nrEventId, $leadUser);
+        test_assert(
+            ($nrFin['status'] ?? '') === 'finalized'
+                && (string) ps_value('SELECT COALESCE(quarantine_deadline, "") AS `value` FROM hmcc_event WHERE id = ?', array('i', $nrEventId), '') === '',
+            'no-reject re-finalize should keep deadline null'
+        );
+
+        // Purge selection works when resource was deleted externally (core
+        // delete removed collection_resource) and cleans/audits with resource_missing.
+        $mrp = $createFinalizedEvent('Missing Reject Event ' . $token, '2031-10-07', true);
+        $mrpEventId = (int) $mrp['event_id'];
+        $mrpRejectId = (int) $mrp['reject_item_id'];
+        $mrpRejectRes = (int) $mrp['reject_resource_id'];
+        ps_query(
+            "INSERT INTO hmcc_face_observation (resource_id, source, source_ref, frame_time_seconds, bbox_json, det_score, embedding_blob, model, created_at)
+             VALUES (?, 'resource_face', NULL, NULL, NULL, 0.9, UNHEX('00000000'), 'test', NOW())",
+            array('i', $mrpRejectRes)
+        );
+        ps_query(
+            "INSERT INTO hmcc_action_suggestion (resource_id, label, confidence, provider, model, prompt_version, status, created_at)
+             VALUES (?, 'smiling', 0.9, 'ollama', 'test-model', 'v1', 'pending', NOW())",
+            array('i', $mrpRejectRes)
+        );
+        ps_query(
+            'INSERT INTO hmcc_duplicate_run (event_id, run_key, created_at) VALUES (?, ?, NOW())',
+            array('i', $mrpEventId, 's', 'missing-run-' . $token)
+        );
+        $mrpRunId = (int) sql_insert_id();
+        ps_query(
+            'INSERT INTO hmcc_duplicate_group (event_id, run_id, created_at) VALUES (?, ?, NOW())',
+            array('i', $mrpEventId, 'i', $mrpRunId)
+        );
+        $mrpGroupId = (int) sql_insert_id();
+        ps_query(
+            'INSERT INTO hmcc_duplicate_member (group_id, item_id, similarity_score) VALUES (?, ?, 0.95)',
+            array('i', $mrpGroupId, 'i', $mrpRejectId)
+        );
+        setup_user(get_user(1));
+        $savedDel = $GLOBALS['resource_deletion_state'] ?? null;
+        $GLOBALS['resource_deletion_state'] = null;
+        try {
+            \delete_resource($mrpRejectRes);
+        } finally {
+            $GLOBALS['resource_deletion_state'] = $savedDel;
+        }
+        test_assert(
+            (int) ps_value('SELECT COUNT(*) AS `value` FROM collection_resource WHERE resource = ?', array('i', $mrpRejectRes), 0) === 0
+                && is_array(ps_query('SELECT * FROM hmcc_item WHERE id = ?', array('i', $mrpRejectId))[0] ?? null),
+            'externally deleted resource should lose collection_resource rows but keep hmcc_item'
+        );
+        ps_query(
+            'UPDATE hmcc_item SET purge_after = DATE_SUB(NOW(), INTERVAL 1 MINUTE) WHERE id = ?',
+            array('i', $mrpRejectId)
+        );
+        setup_user(get_user(1));
+        $mrpPurged = \Hmcc\Review\Quarantine::purgeExpired(date('Y-m-d H:i:s'));
+        test_assert($mrpPurged === 1, 'purge should clean externally deleted missing resource, got ' . $mrpPurged);
+        test_assert(
+            (int) ps_value('SELECT COUNT(*) AS `value` FROM hmcc_item WHERE id = ?', array('i', $mrpRejectId), 0) === 0
+                && (int) ps_value('SELECT COUNT(*) AS `value` FROM hmcc_face_observation WHERE resource_id = ?', array('i', $mrpRejectRes), 0) === 0
+                && (int) ps_value('SELECT COUNT(*) AS `value` FROM hmcc_action_suggestion WHERE resource_id = ?', array('i', $mrpRejectRes), 0) === 0
+                && (int) ps_value('SELECT COUNT(*) AS `value` FROM hmcc_duplicate_member WHERE item_id = ?', array('i', $mrpRejectId), 0) === 0,
+            'missing-resource purge should clean plugin rows'
+        );
+        $mrpAudit = ps_query(
+            "SELECT * FROM hmcc_audit WHERE action = 'quarantine.purge' AND object_type = 'item' AND object_id = ? ORDER BY id ASC",
+            array('i', $mrpRejectId)
+        );
+        test_assert(count($mrpAudit) === 1, 'missing-resource purge should audit once, got ' . count($mrpAudit));
+        if (count($mrpAudit) === 1) {
+            $md = json_decode((string) ($mrpAudit[0]['details_json'] ?? ''), true);
+            test_assert(
+                ($md['resource_missing'] ?? null) === true
+                    && ($md['resource_deleted'] ?? null) === false
+                    && ($md['resource_existed_before_purge'] ?? null) === false
+                    && (int) ($md['item_id'] ?? 0) === $mrpRejectId
+                    && (int) ($md['resource_id'] ?? 0) === $mrpRejectRes
+                    && ($md['original_filename'] ?? '') === 'REJECT.jpg'
+                    && !empty($md['purged_at']),
+                'missing-resource purge audit details mismatch: ' . var_export($md, true)
+            );
+        }
+
+        // Retry recovery: failure after core delete rolls back cleanup; retry
+        // cleans/audits exactly once with resource_missing payload.
+        $rtp = $createFinalizedEvent('Retry Purge Event ' . $token, '2031-10-08', true);
+        $rtpEventId = (int) $rtp['event_id'];
+        $rtpRejectId = (int) $rtp['reject_item_id'];
+        $rtpRejectRes = (int) $rtp['reject_resource_id'];
+        ps_query(
+            "INSERT INTO hmcc_face_observation (resource_id, source, source_ref, frame_time_seconds, bbox_json, det_score, embedding_blob, model, created_at)
+             VALUES (?, 'resource_face', NULL, NULL, NULL, 0.9, UNHEX('00000000'), 'test', NOW())",
+            array('i', $rtpRejectRes)
+        );
+        ps_query(
+            'UPDATE hmcc_item SET purge_after = DATE_SUB(NOW(), INTERVAL 1 MINUTE) WHERE id = ?',
+            array('i', $rtpRejectId)
+        );
+        \Hmcc\Review\Quarantine::setAfterDeleteHook(static function (): void {
+            throw new \RuntimeException('forced cleanup failure');
+        });
+        setup_user(get_user(1));
+        $failedPurge = \Hmcc\Review\Quarantine::purgeExpired(date('Y-m-d H:i:s'));
+        test_assert($failedPurge === 0, 'failed post-delete cleanup should not count as purged, got ' . $failedPurge);
+        test_assert(
+            (int) ps_value('SELECT COUNT(*) AS `value` FROM resource WHERE ref = ?', array('i', $rtpRejectRes), 0) === 0
+                && (int) ps_value('SELECT COUNT(*) AS `value` FROM hmcc_item WHERE id = ?', array('i', $rtpRejectId), 0) === 1
+                && (int) ps_value('SELECT COUNT(*) AS `value` FROM hmcc_face_observation WHERE resource_id = ?', array('i', $rtpRejectRes), 0) === 1,
+            'failed cleanup after core delete should leave item selectable and plugin cleanup rolled back'
+        );
+        test_assert(
+            (int) ps_value(
+                "SELECT COUNT(*) AS `value` FROM hmcc_audit WHERE action = 'quarantine.purge' AND object_id = ?",
+                array('i', $rtpRejectId),
+                0
+            ) === 0,
+            'failed cleanup should not write a purge audit yet'
+        );
+        \Hmcc\Review\Quarantine::setAfterDeleteHook(null);
+        setup_user(get_user(1));
+        $retryPurge = \Hmcc\Review\Quarantine::purgeExpired(date('Y-m-d H:i:s'));
+        test_assert($retryPurge === 1, 'retry purge should clean/audit missing-resource item, got ' . $retryPurge);
+        test_assert(
+            (int) ps_value('SELECT COUNT(*) AS `value` FROM hmcc_item WHERE id = ?', array('i', $rtpRejectId), 0) === 0
+                && (int) ps_value('SELECT COUNT(*) AS `value` FROM hmcc_face_observation WHERE resource_id = ?', array('i', $rtpRejectRes), 0) === 0,
+            'retry purge should remove item and plugin rows'
+        );
+        $rtpAudit = ps_query(
+            "SELECT * FROM hmcc_audit WHERE action = 'quarantine.purge' AND object_type = 'item' AND object_id = ? ORDER BY id ASC",
+            array('i', $rtpRejectId)
+        );
+        test_assert(count($rtpAudit) === 1, 'retry purge should write exactly one audit row, got ' . count($rtpAudit));
+        if (count($rtpAudit) === 1) {
+            $rd = json_decode((string) ($rtpAudit[0]['details_json'] ?? ''), true);
+            test_assert(
+                ($rd['resource_missing'] ?? null) === true
+                    && ($rd['resource_deleted'] ?? null) === false
+                    && (int) ($rd['item_id'] ?? 0) === $rtpRejectId
+                    && (int) ($rd['resource_id'] ?? 0) === $rtpRejectRes
+                    && ($rd['original_filename'] ?? '') === 'REJECT.jpg'
+                    && !empty($rd['purged_at']),
+                'retry purge audit should include missing resource info, got ' . var_export($rd, true)
+            );
+        }
+        test_assert(
+            \Hmcc\Review\Quarantine::purgeExpired(date('Y-m-d H:i:s')) === 0
+                && count(ps_query(
+                    "SELECT id FROM hmcc_audit WHERE action = 'quarantine.purge' AND object_type = 'item' AND object_id = ?",
+                    array('i', $rtpRejectId)
+                )) === 1,
+            'retry purge should be idempotent with one audit row'
+        );
     } finally {
         setup_user(get_user(1));
+        if (class_exists('Hmcc\\Review\\Quarantine', false)) {
+            \Hmcc\Review\Quarantine::setAfterDeleteHook(null);
+        }
         // Clean test-scoped extra plugin rows before shared cleanup removes resources/events.
         try {
             $resources = array_values(array_unique(array_filter(array_map('intval', $fixtures['resources']))));

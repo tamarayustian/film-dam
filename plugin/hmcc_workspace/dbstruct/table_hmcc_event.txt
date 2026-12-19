@@ -9,6 +9,7 @@ status,enum('collecting'§'reviewing'§'ready'§'finalized'§'reopened'§'cancel
 cards_closed_at,datetime,YES,,,
 finalized_by,int(11),YES,,,
 finalized_at,datetime,YES,,,
+quarantine_deadline,datetime,YES,,,
 reopen_count,int unsigned,NO,,0,
 created_by,int(11),YES,,,
 created_at,datetime,YES,,,

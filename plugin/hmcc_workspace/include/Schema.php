@@ -90,6 +90,56 @@ function hmcc_apply_schema_constraints(): void
             hmcc_ensure_not_null($table, $column);
         }
     }
+    hmcc_ensure_event_quarantine_deadline();
+}
+
+/**
+ * Ensure hmcc_event.quarantine_deadline exists (CheckDBStruct adds it for new
+ * and existing installs; this is an idempotent backstop) and backfill it for
+ * events finalized before the column existed. The event-level deadline keeps
+ * the irreversible purge boundary even after rejected item rows are purged.
+ */
+function hmcc_ensure_event_quarantine_deadline(): void
+{
+    $rows = ps_query(
+        "SELECT COLUMN_TYPE
+           FROM information_schema.columns
+          WHERE table_schema = DATABASE() AND table_name = 'hmcc_event' AND column_name = 'quarantine_deadline'
+          LIMIT 1",
+        array(),
+        '',
+        -1,
+        false
+    );
+    if (count($rows) === 0) {
+        ps_query('ALTER TABLE `hmcc_event` ADD COLUMN `quarantine_deadline` DATETIME NULL', array(), '', -1, false);
+    }
+    ps_query(
+        "UPDATE hmcc_event e
+            SET e.quarantine_deadline = (
+                SELECT MIN(i.purge_after)
+                  FROM hmcc_item i
+                  JOIN hmcc_batch b ON b.id = i.batch_id
+                 WHERE i.event_id = e.id
+                   AND i.review_state = 'reject'
+                   AND i.purge_after IS NOT NULL
+                   AND b.status <> 'void'
+            )
+          WHERE e.quarantine_deadline IS NULL
+            AND EXISTS (
+                SELECT 1
+                  FROM hmcc_item i
+                  JOIN hmcc_batch b ON b.id = i.batch_id
+                 WHERE i.event_id = e.id
+                   AND i.review_state = 'reject'
+                   AND i.purge_after IS NOT NULL
+                   AND b.status <> 'void'
+            )",
+        array(),
+        '',
+        -1,
+        false
+    );
 }
 
 function hmcc_ensure_unique_index(string $table, string $name, array $columns): void

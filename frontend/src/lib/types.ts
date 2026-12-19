@@ -69,6 +69,7 @@ export interface ReviewEvent {
   cards_closed_at: string | null;
   finalized_by?: number | null;
   finalized_at?: string | null;
+  quarantine_deadline?: string | null;
   reopen_count?: number;
   earliest_purge_after?: string | null;
   created_by: number | null;

@@ -689,12 +689,16 @@ class Finalizer
                 $enqueuedActions++;
             }
 
+            // Persist the earliest real quarantine purge deadline at event level
+            // so reopen remains blocked even after rejected rows are purged.
+            $eventDeadline = self::resolveEventQuarantineDeadline($eventId);
+
             ps_query(
                 "UPDATE hmcc_event
                     SET status = 'finalized', finalized_by = ?, finalized_at = NOW(),
-                        final_collection_id = ?, updated_at = NOW()
+                        final_collection_id = ?, quarantine_deadline = ?, updated_at = NOW()
                   WHERE id = ?",
-                array('i', $userId, 'i', $finalId, 'i', $eventId)
+                array('i', $userId, 'i', $finalId, 's', $eventDeadline, 'i', $eventId)
             );
 
             $auditDetails = array(
@@ -704,6 +708,7 @@ class Finalizer
                 'final_collection_name' => $finalName,
                 'collection_created' => $collectionCreated,
                 'previous_final_collection_id' => $previousFinalId > 0 ? $previousFinalId : null,
+                'quarantine_deadline' => $eventDeadline,
                 'kept_count' => count($keptSummaries),
                 'rejected_count' => count($rejectedSummaries),
                 'kept' => $keptAudit,
@@ -734,6 +739,7 @@ class Finalizer
                 'final_collection_id' => $finalId,
                 'final_collection_name' => $finalName,
                 'collection_created' => $collectionCreated,
+                'quarantine_deadline' => $eventDeadline,
                 'kept_count' => count($keptSummaries),
                 'rejected_count' => count($rejectedSummaries),
                 'kept' => $keptSummaries,
@@ -770,26 +776,33 @@ class Finalizer
             }
 
             $deadlineRows = ps_query(
-                "SELECT MIN(i.purge_after) AS earliest_purge_after, NOW() AS db_now
-                   FROM hmcc_item i
-                   JOIN hmcc_batch b ON b.id = i.batch_id
-                  WHERE i.event_id = ?
-                    AND b.status <> 'void'
-                    AND i.review_state = 'reject'
-                    AND i.purge_after IS NOT NULL",
+                "SELECT NOW() AS db_now,
+                        (SELECT MIN(i.purge_after)
+                           FROM hmcc_item i
+                           JOIN hmcc_batch b ON b.id = i.batch_id
+                          WHERE i.event_id = ?
+                            AND b.status <> 'void'
+                            AND i.review_state = 'reject'
+                            AND i.purge_after IS NOT NULL) AS earliest_purge_after",
                 array('i', $eventId)
             );
-            $earliest = $deadlineRows[0]['earliest_purge_after'] ?? null;
             $dbNow = (string) ($deadlineRows[0]['db_now'] ?? date('Y-m-d H:i:s'));
-            if ($earliest !== null && $earliest !== '') {
-                $earliestTs = strtotime((string) $earliest);
-                $nowTs = strtotime($dbNow);
-                if ($earliestTs !== false && $nowTs !== false && $nowTs >= $earliestTs) {
-                    Api::error(
-                        'reopen_deadline_passed',
-                        'Quarantine purge deadline has passed; this event can no longer be reopened',
-                        409
-                    );
+            $nowTs = strtotime($dbNow);
+            $eventDeadline = $event['quarantine_deadline'] ?? null;
+            $earliest = $deadlineRows[0]['earliest_purge_after'] ?? null;
+
+            // Persisted event-level deadline survives purge deleting rejected
+            // item rows; remaining min(deadline) is an extra backstop.
+            foreach (array($eventDeadline, $earliest) as $candidateDeadline) {
+                if ($candidateDeadline !== null && $candidateDeadline !== '') {
+                    $deadlineTs = strtotime((string) $candidateDeadline);
+                    if ($nowTs !== false && $deadlineTs !== false && $nowTs >= $deadlineTs) {
+                        Api::error(
+                            'reopen_deadline_passed',
+                            'Quarantine purge deadline has passed; this event can no longer be reopened',
+                            409
+                        );
+                    }
                 }
             }
 
@@ -805,6 +818,7 @@ class Finalizer
                 'status' => 'reopened',
                 'previous_reopen_count' => $previousCount,
                 'reopen_count' => $newCount,
+                'quarantine_deadline' => ($eventDeadline !== null && $eventDeadline !== '') ? (string) $eventDeadline : null,
                 'earliest_purge_after' => ($earliest !== null && $earliest !== '') ? (string) $earliest : null,
                 'final_collection_id' => $finalCollectionId > 0 ? $finalCollectionId : null,
                 'reopened_by' => $userId,
@@ -816,6 +830,7 @@ class Finalizer
                 'event_id' => $eventId,
                 'status' => 'reopened',
                 'reopen_count' => $newCount,
+                'quarantine_deadline' => ($eventDeadline !== null && $eventDeadline !== '') ? (string) $eventDeadline : null,
                 'earliest_purge_after' => ($earliest !== null && $earliest !== '') ? (string) $earliest : null,
             );
         });
@@ -927,6 +942,22 @@ class Finalizer
             array('i', $resourceId, 'i', $field)
         );
         return (string) ($rows[0]['name'] ?? '');
+    }
+
+    private static function resolveEventQuarantineDeadline(int $eventId): ?string
+    {
+        $rows = ps_query(
+            "SELECT MIN(i.purge_after) AS `value`
+               FROM hmcc_item i
+               JOIN hmcc_batch b ON b.id = i.batch_id
+              WHERE i.event_id = ?
+                AND i.review_state = 'reject'
+                AND i.purge_after IS NOT NULL
+                AND b.status <> 'void'",
+            array('i', $eventId)
+        );
+        $value = $rows[0]['value'] ?? null;
+        return ($value !== null && $value !== '') ? (string) $value : null;
     }
 
     private static function ownerLabel(int $userId): string

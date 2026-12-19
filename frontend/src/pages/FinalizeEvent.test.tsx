@@ -323,11 +323,20 @@ describe('Event finalization and reopen UI', () => {
       makeItem({
         id: 22,
         resource_id: 302,
-        original_filename: 'pending.jpg',
+        original_filename: 'deferred.jpg',
         captured_at: '2026-12-17 09:00:00',
         analysis_state: 'ready',
         review_state: 'pending',
         deferred: 1,
+      }),
+      makeItem({
+        id: 23,
+        resource_id: 303,
+        original_filename: 'pending.jpg',
+        captured_at: '2026-12-17 09:00:00',
+        analysis_state: 'ready',
+        review_state: 'pending',
+        deferred: 0,
       }),
     ];
     const harness = createHarness({
@@ -345,6 +354,7 @@ describe('Event finalization and reopen UI', () => {
     expect(within(dialog).getAllByText(/deferred/i).length).toBeGreaterThan(0);
     expect(within(dialog).getAllByText(/analysis.*not ready|analysis-ready/i).length).toBeGreaterThan(0);
     expect(within(dialog).getAllByText(/missing.*timestamp|missing.*capture/i).length).toBeGreaterThan(0);
+    expect(within(dialog).getByText('Unresolved: 2')).toBeInTheDocument();
     expect(within(dialog).getByRole('button', { name: /confirm finalize/i })).toBeDisabled();
   });
 
@@ -401,7 +411,7 @@ describe('Event finalization and reopen UI', () => {
         final_collection_id: 555,
         finalized_by: 2,
         finalized_at: '2026-12-17 13:00:00',
-        earliest_purge_after: '2099-01-15 13:00:00',
+        quarantine_deadline: '2099-01-15 13:00:00',
       },
     });
     renderReview(harness, leadBootstrap);
@@ -425,7 +435,7 @@ describe('Event finalization and reopen UI', () => {
       event: {
         status: 'finalized',
         final_collection_id: 555,
-        earliest_purge_after: '2000-01-01 00:00:00',
+        quarantine_deadline: '2000-01-01 00:00:00',
       },
     });
     renderReview(harness, leadBootstrap);
@@ -439,6 +449,7 @@ describe('Event finalization and reopen UI', () => {
         status: 'finalized',
         final_collection_id: 555,
         earliest_purge_after: '2099-01-15 13:00:00',
+        quarantine_deadline: '2099-01-15 13:00:00',
       },
     });
     mockedApiCall.mockImplementation(

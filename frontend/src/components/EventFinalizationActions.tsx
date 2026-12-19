@@ -56,12 +56,25 @@ function hasValidCapturedAt(value: string | null | undefined): boolean {
   return typeof value === 'string' && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(value.trim());
 }
 
+function deadlineTimestamp(value: string): number | null {
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return null;
+  }
+  const normalized = trimmed.replace(' ', 'T');
+  // Honour an explicit UTC/offset timestamp when supplied; bare DB DATETIME
+  // values from the server are UTC in this deployment (MariaDB NOW()).
+  const hasExplicitZone = /(Z|[+-]\d{2}:?\d{2})$/i.test(normalized);
+  const parsed = Date.parse(hasExplicitZone ? normalized : `${normalized}Z`);
+  return Number.isNaN(parsed) ? null : parsed;
+}
+
 function deadlinePassed(value: string | null | undefined): boolean {
   if (!value) {
     return false;
   }
-  const timestamp = Date.parse(value.replace(' ', 'T'));
-  if (Number.isNaN(timestamp)) {
+  const timestamp = deadlineTimestamp(value);
+  if (timestamp === null) {
     return false;
   }
   return Date.now() >= timestamp;
@@ -90,7 +103,10 @@ export function previewFinalNames(event: ReviewEvent, items: ReviewItem[]): Nami
     if (fileA !== fileB) {
       return fileA < fileB ? -1 : 1;
     }
-    return a.resource_id - b.resource_id;
+    if (a.resource_id !== b.resource_id) {
+      return a.resource_id - b.resource_id;
+    }
+    return a.id - b.id;
   });
   const compactDate = event.event_date.replace(/-/g, '');
   return sorted.map((item, index) => {
@@ -138,8 +154,10 @@ export default function EventFinalizationActions({
   const effectiveEvent = detailEvent ?? event;
   const keptItems = items.filter((item) => item.review_state === 'keep');
   const rejectedItems = items.filter((item) => item.review_state === 'reject');
-  const pendingItems = items.filter((item) => item.review_state === 'pending');
   const deferredItems = items.filter((item) => isDeferred(item.deferred));
+  const pendingItems = items.filter(
+    (item) => item.review_state === 'pending' && !isDeferred(item.deferred),
+  );
   const unreviewedBatches = batches.filter(
     (batch) => batch.status !== 'void' && batch.status !== 'reviewed',
   );
@@ -204,7 +222,8 @@ export default function EventFinalizationActions({
   }
 
   const namingPreview = previewFinalNames(effectiveEvent, items);
-  const revisitDeadlinePassed = deadlinePassed(event.earliest_purge_after);
+  const reopenDeadline = event.quarantine_deadline ?? event.earliest_purge_after ?? null;
+  const revisitDeadlinePassed = deadlinePassed(reopenDeadline);
 
   async function openFinalizeDialog(): Promise<void> {
     if (loadingFinalize || submitting) {
@@ -465,10 +484,8 @@ export default function EventFinalizationActions({
               Reopening pauses quarantine purge and lets leads change decisions and re-finalize.
               Filenames may change for exported or shared copies after re-finalization.
             </p>
-            {event.earliest_purge_after ? (
-              <p className="hmcc-muted">
-                Quarantine purge deadline: {event.earliest_purge_after}
-              </p>
+            {reopenDeadline ? (
+              <p className="hmcc-muted">Quarantine purge deadline: {reopenDeadline}</p>
             ) : null}
             {reopenError ? (
               <p className="hmcc-error" role="alert">
