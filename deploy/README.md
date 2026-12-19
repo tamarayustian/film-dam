@@ -35,3 +35,38 @@ and exits `0`) and exit code `0`. Re-running is idempotent.
 Event finalization and reopen are synchronous lead actions via
 `review.events.finalize` / `review.events.reopen`; enrichment jobs are queued
 for the worker. No additional per-minute plugin job is required for Task 9.
+
+## Existing face backfill (Task 11)
+
+`scripts/sync_face_observations.php` mirrors existing official `resource_face`
+rows for active library resources into `hmcc_face_observation`
+(`source='resource_face'`, `source_ref=resource_face.ref`, normalised 2048-byte
+embedding). It is idempotent on `(source, source_ref)`, never deletes or
+overwrites observations, skips inactive/rejected/quarantined resources, and
+enqueues one deduped `cluster_faces` job when new observations are inserted.
+It reads ResourceSpace core tables and writes only `hmcc_face_observation` and
+`hmcc_job`.
+
+Tested command for the local demo (after `./scripts/dev_sync.sh`):
+
+```bash
+# Dry run: counts only, no writes and no job enqueue
+docker cp scripts/sync_face_observations.php resourcespace11:/tmp/sync_face_observations.php
+docker exec -w /var/www/resourcespace resourcespace11 php /tmp/sync_face_observations.php --dry-run
+
+# Actual idempotent backfill
+docker exec -w /var/www/resourcespace resourcespace11 php /tmp/sync_face_observations.php
+```
+
+Output is a single line:
+`sync_face_observations: <time> core_rows=... scanned=... existing=... to_insert=... inserted=... skipped_invalid=... skipped_inactive_or_rejected=... enqueued_cluster=0|1 dry_run=0|1`.
+Options: `--dry-run`, `--no-enqueue`, `--limit=N`. Environment overrides:
+`HMCC_RS_ROOT` (docroot) and `HMCC_SYNC_USER` (admin user ref; defaults to the
+first admin-group user). On production, run after deployment (and after the
+official faces plugin has detected existing faces); an optional weekly cron
+entry is safe because the script is idempotent:
+
+```cron
+# Optional weekly Sunday 02:30 HKT: mirror any new official face rows
+30 2 * * 0 docker exec -w /var/www/resourcespace resourcespace11 php /opt/hmcc/sync_face_observations.php >> /var/log/hmcc_people_sync.log 2>&1
+```

@@ -3,6 +3,7 @@ import type { BootstrapCapabilities, BootstrapData } from './lib/api';
 import LibraryPage from './pages/LibraryPage';
 import EventsPage from './pages/EventsPage';
 import ReviewPage from './pages/ReviewPage';
+import PeoplePage from './pages/PeoplePage';
 
 export interface NavItem {
   id: string;
@@ -137,6 +138,8 @@ export default function App({ bootstrap = null }: AppProps) {
           ) : (
             <EventsPage bootstrap={bootstrap} />
           )
+        ) : route.page === 'people' && capabilities.people ? (
+          <PeoplePage bootstrap={bootstrap} />
         ) : (
           <p className="hmcc-placeholder">Select a workspace.</p>
         )}

@@ -1715,3 +1715,238 @@ body {
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* Task 11: People / face grouping */
+.hmcc-people {
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+}
+
+.hmcc-people h1 {
+  margin: 0 0 4px;
+  font-size: 1.75rem;
+  letter-spacing: -0.01em;
+}
+
+.hmcc-people-section {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.hmcc-people-section-header {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.hmcc-people-section-header h2 {
+  margin: 0 0 4px;
+  font-size: 1.2rem;
+}
+
+.hmcc-empty h3 {
+  margin: 0 0 6px;
+  font-size: 1rem;
+}
+
+.hmcc-people-grid {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+  gap: 14px;
+}
+
+.hmcc-person-card {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 12px;
+  border: 1px solid #e3e8ee;
+  border-radius: 12px;
+  background: var(--hmcc-brand-surface);
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.04);
+}
+
+.hmcc-person-cover {
+  width: 72px;
+  height: 72px;
+  flex: 0 0 72px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border-radius: 12px;
+  background: #e8eef4;
+  color: var(--hmcc-brand-primary);
+  font-size: 1.5rem;
+  font-weight: 700;
+}
+
+.hmcc-person-cover img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.hmcc-person-body {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.hmcc-person-name {
+  margin: 0;
+  font-size: 1.05rem;
+  overflow-wrap: anywhere;
+}
+
+.hmcc-person-meta,
+.hmcc-suggestion-meta {
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  color: var(--hmcc-brand-muted);
+  font-size: 0.84rem;
+}
+
+.hmcc-person-actions,
+.hmcc-suggestion-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.hmcc-suggestion-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 14px;
+}
+
+.hmcc-suggestion-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  border: 1px solid #e3e8ee;
+  border-radius: 12px;
+  background: var(--hmcc-brand-surface);
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.04);
+}
+
+.hmcc-suggestion-header h3 {
+  margin: 0 0 4px;
+  font-size: 1.05rem;
+}
+
+.hmcc-suggestion-hint {
+  margin: 6px 0 0;
+  display: inline-block;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: #fff5db;
+  color: #7a4b00;
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+
+.hmcc-face-grid {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
+  gap: 10px;
+}
+
+.hmcc-face-evidence {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px;
+  border: 1px solid #e3e8ee;
+  border-radius: 10px;
+  background: #fafcfe;
+}
+
+.hmcc-face-evidence-selected {
+  border-color: var(--hmcc-brand-primary);
+  box-shadow: 0 0 0 2px rgba(0, 85, 140, 0.16);
+}
+
+.hmcc-face-select {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  cursor: pointer;
+}
+
+.hmcc-face-select input {
+  width: 17px;
+  height: 17px;
+  cursor: pointer;
+}
+
+.hmcc-face-crop {
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border-radius: 8px;
+  background: #e8eef4;
+}
+
+.hmcc-face-crop img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.hmcc-face-placeholder {
+  color: var(--hmcc-brand-muted);
+  font-weight: 700;
+}
+
+.hmcc-face-caption,
+.hmcc-face-source {
+  margin: 0;
+  font-size: 0.78rem;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+
+.hmcc-face-caption {
+  color: var(--hmcc-brand-ink);
+  font-weight: 600;
+}
+
+.hmcc-face-source {
+  color: var(--hmcc-brand-muted);
+}
+
+.hmcc-people-dialog {
+  width: min(520px, 100%);
+}
+
+@media (max-width: 640px) {
+  .hmcc-people-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .hmcc-suggestion-actions .hmcc-button {
+    flex: 1 1 calc(50% - 4px);
+  }
+}

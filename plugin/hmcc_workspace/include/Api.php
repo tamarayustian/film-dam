@@ -19,6 +19,7 @@ require_once __DIR__ . '/Review/Events.php';
 require_once __DIR__ . '/Review/Uploader.php';
 require_once __DIR__ . '/Review/ReviewService.php';
 require_once __DIR__ . '/Review/Finalizer.php';
+require_once __DIR__ . '/People/PeopleService.php';
 
 class ApiException extends \RuntimeException
 {
@@ -154,6 +155,15 @@ class Api
         self::register('review.items.decide', array(self::class, 'reviewItemsDecide'), true);
         self::register('review.items.defer', array(self::class, 'reviewItemsDefer'), true);
         self::register('review.batches.complete', array(self::class, 'reviewBatchesComplete'), true);
+        self::register('people.list', array(self::class, 'peopleList'));
+        self::register('people.suggestions', array(self::class, 'peopleSuggestions'));
+        self::register('people.confirm', array(self::class, 'peopleConfirm'), true);
+        self::register('people.assign', array(self::class, 'peopleAssign'), true);
+        self::register('people.merge', array(self::class, 'peopleMerge'), true);
+        self::register('people.split', array(self::class, 'peopleSplit'), true);
+        self::register('people.rename', array(self::class, 'peopleRename'), true);
+        self::register('people.ignore', array(self::class, 'peopleIgnore'), true);
+        self::register('people.face_crop', array(self::class, 'peopleFaceCrop'));
     }
 
     /**
@@ -533,6 +543,111 @@ class Api
         $payload = self::reviewPayload($input);
         $batchId = self::requirePositiveInt($payload, 'batch_id');
         return \Hmcc\Review\ReviewService::completeBatch($batchId, self::currentUserId(), self::reviewOptions($payload));
+    }
+
+    private static function peoplePayload(array $input): array
+    {
+        return self::reviewPayload($input);
+    }
+
+    private static function peopleList(array $input): array
+    {
+        self::requireAuthenticated();
+        return \Hmcc\People\PeopleService::listPeople();
+    }
+
+    private static function peopleSuggestions(array $input): array
+    {
+        self::requireAuthenticated();
+        return \Hmcc\People\PeopleService::listSuggestions();
+    }
+
+    private static function peopleConfirm(array $input): array
+    {
+        self::requireAuthenticated();
+        $payload = self::peoplePayload($input);
+        $clusterId = self::requirePositiveInt($payload, 'cluster_id');
+        $displayName = '';
+        if (array_key_exists('display_name', $payload) && $payload['display_name'] !== null) {
+            if (!is_scalar($payload['display_name'])) {
+                self::error('invalid_display_name', 'display_name must be a string', 400);
+            }
+            $displayName = (string) $payload['display_name'];
+        }
+        $existingPersonId = null;
+        if (array_key_exists('existing_person_id', $payload) && $payload['existing_person_id'] !== null && $payload['existing_person_id'] !== '') {
+            if (!is_numeric($payload['existing_person_id']) || (int) $payload['existing_person_id'] <= 0 || (int) $payload['existing_person_id'] != $payload['existing_person_id']) {
+                self::error('invalid_existing_person_id', 'existing_person_id must be a positive integer', 400);
+            }
+            $existingPersonId = (int) $payload['existing_person_id'];
+        }
+        return \Hmcc\People\PeopleService::confirmCluster(
+            $clusterId,
+            $displayName,
+            $existingPersonId,
+            self::currentUserId()
+        );
+    }
+
+    private static function peopleAssign(array $input): array
+    {
+        self::requireAuthenticated();
+        $payload = self::peoplePayload($input);
+        $clusterId = self::requirePositiveInt($payload, 'cluster_id');
+        $personId = self::requirePositiveInt($payload, 'person_id');
+        return \Hmcc\People\PeopleService::assignToPerson($clusterId, $personId, self::currentUserId());
+    }
+
+    private static function peopleMerge(array $input): array
+    {
+        self::requireAuthenticated();
+        $payload = self::peoplePayload($input);
+        $sourceId = self::requirePositiveInt($payload, 'source_person_id');
+        $targetId = self::requirePositiveInt($payload, 'target_person_id');
+        return \Hmcc\People\PeopleService::mergePeople($sourceId, $targetId, self::currentUserId());
+    }
+
+    private static function peopleSplit(array $input): array
+    {
+        self::requireAuthenticated();
+        $payload = self::peoplePayload($input);
+        $clusterId = self::requirePositiveInt($payload, 'cluster_id');
+        $observationIds = $payload['observation_ids'] ?? null;
+        if (!is_array($observationIds)) {
+            self::error('invalid_observations', 'observation_ids must be a list of observation IDs', 400);
+        }
+        return \Hmcc\People\PeopleService::splitFaces($clusterId, $observationIds, self::currentUserId());
+    }
+
+    private static function peopleRename(array $input): array
+    {
+        self::requireAuthenticated();
+        $payload = self::peoplePayload($input);
+        $personId = self::requirePositiveInt($payload, 'person_id');
+        $displayName = array_key_exists('display_name', $payload) && is_scalar($payload['display_name'])
+            ? (string) $payload['display_name']
+            : '';
+        return \Hmcc\People\PeopleService::renamePerson($personId, $displayName, self::currentUserId());
+    }
+
+    private static function peopleIgnore(array $input): array
+    {
+        self::requireAuthenticated();
+        $payload = self::peoplePayload($input);
+        $clusterId = self::requirePositiveInt($payload, 'cluster_id');
+        return \Hmcc\People\PeopleService::ignoreCluster($clusterId, self::currentUserId());
+    }
+
+    private static function peopleFaceCrop(array $input): array
+    {
+        self::requireAuthenticated();
+        $payload = self::peoplePayload($input);
+        $observationId = self::requirePositiveInt($payload, 'observation_id');
+        $crop = \Hmcc\People\PeopleService::faceCrop($observationId);
+        $bytesLength = isset($crop['bytes']) && is_string($crop['bytes']) ? strlen($crop['bytes']) : 0;
+        unset($crop['bytes']);
+        $crop['size_bytes'] = $bytesLength;
+        return $crop;
     }
 
     private static function currentUserId(): int

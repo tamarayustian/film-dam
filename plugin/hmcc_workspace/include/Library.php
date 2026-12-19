@@ -233,6 +233,13 @@ class Library
 
         $canEdit = (bool) get_edit_access($ref);
 
+        $faceObservations = array();
+        $peopleServiceFile = __DIR__ . '/People/PeopleService.php';
+        if (is_file($peopleServiceFile)) {
+            require_once $peopleServiceFile;
+            $faceObservations = \Hmcc\People\PeopleService::faceObservationsForAsset($ref);
+        }
+
         return array(
             'ref' => $ref,
             'title' => self::fieldValue($fields, $titleField),
@@ -243,6 +250,7 @@ class Library
             'native_url' => self::nativeUrl($ref),
             'people' => self::peopleForResource($personField, $personMode, $resourceNodes, $nodeNames, $fields),
             'actions' => self::actionNamesForField($resourceNodes, $actionField, $nodeNames, $actionLabelByNode),
+            'face_observations' => $faceObservations,
             'event_name' => $eventName,
             'can_edit' => $canEdit,
             'editable_fields' => $canEdit ? self::editableFields() : array(),
@@ -345,7 +353,7 @@ class Library
     /**
      * Validate readability and throw 404/403 API errors.
      */
-    private static function assertReadable(int $ref): array
+    public static function assertReadable(int $ref): array
     {
         if ($ref <= 0) {
             Api::error('not_found', 'Resource not found', 404);
@@ -865,7 +873,7 @@ class Library
      *
      * @return 'text'|'nodes'|null
      */
-    private static function personFieldMode(int $field): ?string
+    public static function personFieldMode(int $field): ?string
     {
         $type = self::fieldType($field);
         if ($type === null) {

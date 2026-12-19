@@ -36,6 +36,60 @@ export interface LibraryFilters {
   sort?: string;
 }
 
+export interface FaceObservationSummary {
+  id: number;
+  resource_id: number;
+  source: string;
+  source_ref: number | null;
+  frame_time_seconds: number | null;
+  bbox: number[] | null;
+  det_score: number | null;
+  crop_url: string;
+  cluster_id: number | null;
+  cluster_status: string | null;
+  pending_suggestion?: boolean;
+  person_id: number | null;
+  person_name: string | null;
+  resource_title?: string;
+  resource_thumb_url?: string;
+  media_type?: string;
+  similarity_score?: number | null;
+  is_reference?: boolean;
+}
+
+export interface PersonSummary {
+  id: number;
+  display_name: string;
+  node_ref: number | null;
+  status: string;
+  face_count: number;
+  observation_count?: number;
+  asset_count: number;
+  resource_count?: number;
+  cover_observation_id?: number | null;
+  cover_url: string | null;
+  crop_url?: string | null;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface PersonSuggestion {
+  id: number;
+  cluster_id?: number;
+  run_id?: number | null;
+  status: string;
+  suggested_person_id: number | null;
+  suggested_person_name: string | null;
+  face_count: number;
+  observation_count?: number;
+  asset_count: number;
+  resource_count?: number;
+  resources: number[];
+  cover_observation_id?: number | null;
+  cover_url: string | null;
+  members: FaceObservationSummary[];
+}
+
 export interface AssetDetail {
   ref: number;
   title: string;
@@ -46,6 +100,7 @@ export interface AssetDetail {
   native_url: string;
   people: string[];
   actions: string[];
+  face_observations?: FaceObservationSummary[];
   event_name: string | null;
   can_edit: boolean;
   editable_fields: string[];

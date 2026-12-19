@@ -13,7 +13,7 @@ plugin/hmcc_workspace/   ResourceSpace plugin (yaml, config, dbstruct, hooks,
                          include/Auth.php, gfx/frontend/ built SPA assets)
 frontend/                React/Vite/TypeScript SPA source (built on the host)
 tests/php/               PHP tests (schema/bootstrap + API/auth) and runner
-scripts/                 dev sync + test helpers
+scripts/                 dev sync + test helpers (+ hmcc_cron.php, sync_face_observations.php)
 ```
 
 ## Development against the local demo
