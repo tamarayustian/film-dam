@@ -623,16 +623,39 @@ def test_analyze_item_promotes_closed_batch_when_no_pending_items(
     assert "b.status in ('analyzing','uploading')" in low
     assert "pending_item.analysis_state = 'pending'" in low
     assert "not exists" in low
-    # Batch update is part of the same transaction after the item update.
-    update_queries = [
-        (sql, params)
-        for sql, params in conn.queries
-        if "update hmcc_item set captured_at" in " ".join(sql.lower().split())
-        or "update hmcc_batch" in " ".join(sql.lower().split())
+    # Batch row lock (FOR UPDATE) precedes item update and aggregate update,
+    # all within one transaction (batch -> item lock order matching PHP).
+    sql_events = [
+        (index, " ".join(str(sql).lower().split()))
+        for index, (kind, sql) in enumerate(conn.events)
+        if kind == "sql"
     ]
-    assert len(update_queries) == 2
-    assert "update hmcc_item" in update_queries[0][0].lower()
-    assert "update hmcc_batch" in update_queries[1][0].lower()
+    lock_index = next(
+        index
+        for index, sql in sql_events
+        if "select id from hmcc_batch" in sql and "for update" in sql
+    )
+    item_index = next(
+        index
+        for index, sql in sql_events
+        if "update hmcc_item set captured_at" in sql
+    )
+    batch_index = next(
+        index
+        for index, sql in sql_events
+        if sql.startswith("update hmcc_batch b set b.status = 'ready'")
+    )
+    assert lock_index < item_index < batch_index
+    assert conn.events[lock_index][1].lower().find("for update") >= 0
+    kind_between = [
+        kind
+        for kind, _value in conn.events[lock_index + 1 : batch_index]
+        if kind in ("begin", "commit", "rollback")
+    ]
+    assert kind_between == []
+    assert conn.rollbacks == 0
+    assert conn.commits == 1
+    assert [params for _sql, params in conn.batch_updates] == [(19,)]
     assert result["batch_id"] == 19
 
 

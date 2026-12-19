@@ -3,6 +3,7 @@ storage/materialization, stale/timeout queue handling, rerun coalescing and
 batch lifecycle coordination. All HTTP tests use loopback servers only."""
 from __future__ import annotations
 
+import copy
 import errno
 import json
 import re
@@ -521,18 +522,29 @@ class FakeJobConnection:
         self.commits = 0
         self.rollbacks = 0
         self.transactions = 0
+        self._in_tx = False
+        self._snapshot = None
 
     def cursor(self, dictionary=False):
         return FakeJobCursor(self)
 
     def start_transaction(self):
         self.transactions += 1
+        if not self._in_tx:
+            self._in_tx = True
+            self._snapshot = copy.deepcopy(self.jobs)
 
     def commit(self):
         self.commits += 1
+        self._in_tx = False
+        self._snapshot = None
 
     def rollback(self):
         self.rollbacks += 1
+        if self._snapshot is not None:
+            self.jobs = self._snapshot
+        self._in_tx = False
+        self._snapshot = None
 
     def close(self):
         pass
@@ -818,6 +830,102 @@ def test_claim_job_reclaims_stale_running_and_handles_exhausted():
     assert reclaimed["status"] == "running"
     assert reclaimed["attempts"] == 1
     assert rerun.jobs[4]["rerun_requested"] == 0
+
+
+def test_claim_job_idle_queue_persists_stale_terminalization():
+    from hmcc_worker import queue
+
+    # No queued/claimable work: stale cleanup must still commit, not rollback.
+    conn = FakeJobConnection(
+        jobs=[
+            _job_row(
+                id=6,
+                status="running",
+                attempts=3,
+                max_attempts=3,
+                rerun_requested=0,
+                locked_age_seconds=2000,
+                locked_by="dead-worker",
+                available_now=False,
+            )
+        ]
+    )
+    assert queue.claim_job(conn, "worker-2", ["analyze_item"], stale_seconds=1800) is None
+    assert conn.rollbacks == 0
+    assert conn.commits == 1
+    job = conn.jobs[6]
+    assert job["status"] == "failed"
+    assert job["last_error"] == "stale_timeout"
+    assert job["locked_by"] is None
+    assert job["locked_at"] is None
+    assert job["finished_at"] == "now"
+
+    # Stale terminalization and claiming a different queued job commit together.
+    conn2 = FakeJobConnection(
+        jobs=[
+            _job_row(
+                id=7,
+                status="running",
+                attempts=3,
+                max_attempts=3,
+                rerun_requested=0,
+                locked_age_seconds=2000,
+                locked_by="dead-worker",
+                available_now=False,
+            ),
+            _job_row(id=8, status="queued", attempts=0, priority=10, available_now=True),
+        ]
+    )
+    claimed = queue.claim_job(conn2, "worker-2", ["analyze_item"], stale_seconds=1800)
+    assert claimed is not None and claimed["id"] == 8
+    assert conn2.rollbacks == 0
+    assert conn2.commits == 1
+    assert conn2.jobs[7]["status"] == "failed"
+    assert conn2.jobs[7]["last_error"] == "stale_timeout"
+    assert conn2.jobs[8]["status"] == "running"
+    assert conn2.jobs[8]["attempts"] == 1
+
+
+def test_claim_job_rolls_back_stale_cleanup_on_error():
+    from hmcc_worker import queue
+
+    class FailingClaimConnection(FakeJobConnection):
+        def handle(self, sql, params):
+            if "for update skip locked" in " ".join(sql.split()).lower():
+                raise RuntimeError("simulated claim failure")
+            return super().handle(sql, params)
+
+    conn = FailingClaimConnection(
+        jobs=[
+            _job_row(
+                id=9,
+                status="running",
+                attempts=3,
+                max_attempts=3,
+                rerun_requested=0,
+                locked_age_seconds=2000,
+                locked_by="dead-worker",
+                available_now=False,
+            )
+        ]
+    )
+    with pytest.raises(RuntimeError, match="simulated claim failure"):
+        queue.claim_job(conn, "worker-2", ["analyze_item"], stale_seconds=1800)
+    assert conn.rollbacks == 1
+    assert conn.commits == 0
+    # Rollback restored the pre-transaction stale running state.
+    assert conn.jobs[9]["status"] == "running"
+    assert conn.jobs[9]["locked_by"] == "dead-worker"
+
+
+def test_fake_job_connection_rollback_restores_snapshot():
+    conn = FakeJobConnection(jobs=[_job_row(id=10, status="queued")])
+    conn.start_transaction()
+    conn.jobs[10]["status"] = "failed"
+    conn.jobs[10]["last_error"] = "changed"
+    conn.rollback()
+    assert conn.jobs[10]["status"] == "queued"
+    assert conn.jobs[10]["last_error"] is None
 
 
 def test_enqueue_job_coalesces_running_and_requeues_terminal():

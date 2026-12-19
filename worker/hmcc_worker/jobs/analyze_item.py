@@ -498,6 +498,13 @@ LOAD_ITEM_SQL = (
     "WHERE i.id = %s"
 )
 
+# Match PHP batch -> item lock order (Uploader::closeBatch / ReviewService):
+# lock the batch row FOR UPDATE before updating/locking hmcc_item, then run
+# the guarded batch aggregate update in the same transaction. This avoids the
+# worker item->batch vs PHP batch->item InnoDB deadlock window.
+LOCK_BATCH_FOR_UPDATE_SQL = (
+    "SELECT id FROM hmcc_batch WHERE id = %s FOR UPDATE"
+)
 UPDATE_ITEM_SQL = (
     "UPDATE hmcc_item SET captured_at = %s, captured_at_raw = %s, "
     "time_source = %s, flags_json = %s, analysis_state = %s, "
@@ -835,6 +842,10 @@ def process(job: dict[str, Any], ctx: Any) -> dict[str, Any]:
         if video_info is not None:
             flags_doc["video"] = video_info
 
+        # Acquire the batch row lock before updating hmcc_item so worker lock
+        # order matches PHP event -> batch -> item transactions (avoiding a
+        # batch<->item deadlock with Uploader::closeBatch / ReviewService).
+        cursor.execute(LOCK_BATCH_FOR_UPDATE_SQL, (batch_id,))
         cursor.execute(
             UPDATE_ITEM_SQL,
             (

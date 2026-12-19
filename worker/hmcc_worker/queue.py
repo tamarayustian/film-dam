@@ -134,7 +134,10 @@ def claim_job(
         cursor.execute(select_sql, tuple(select_params))
         row = cursor.fetchone()
         if not row:
-            conn.rollback()
+            # Persist stale cleanup (terminalized/requeued exhausted locks)
+            # even when the queue is otherwise idle; rolling back here would
+            # discard it and leave exhausted stale running jobs cycling forever.
+            conn.commit()
             return None
         job = dict(row)
         cursor.execute(update_sql, (worker_id, job["id"]))

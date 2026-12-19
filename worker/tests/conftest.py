@@ -1,6 +1,7 @@
 """Shared fixtures/helpers for synthetic media and fake DB connections."""
 from __future__ import annotations
 
+import copy
 import hashlib
 import subprocess
 from pathlib import Path
@@ -135,6 +136,7 @@ class FakeCursor:
 
     def execute(self, sql: str, params=None):
         self.db.queries.append((sql, params))
+        self.db.events.append(("sql", sql))
         self.result_rows = self.db.handle(sql, params)
         return None
 
@@ -155,24 +157,46 @@ class FakeConnection:
         self.job = job
         self.item = item
         self.queries: list[tuple[str, object]] = []
+        self.events: list[tuple[str, object]] = []
         self.commits = 0
         self.rollbacks = 0
         self.transactions = 0
         self.item_updates: list[dict] = []
         self.batch_updates: list[tuple[str, object]] = []
         self.job_upserts: list[dict] = []
+        self._tx_snapshot = None
 
     def cursor(self, dictionary: bool = False):
         return FakeCursor(self)
 
     def start_transaction(self):
         self.transactions += 1
+        self.events.append(("begin", None))
+        if self._tx_snapshot is None:
+            self._tx_snapshot = (
+                copy.deepcopy(self.job),
+                copy.deepcopy(self.item),
+                list(self.item_updates),
+                list(self.batch_updates),
+                list(self.job_upserts),
+            )
 
     def commit(self):
         self.commits += 1
+        self.events.append(("commit", None))
+        self._tx_snapshot = None
 
     def rollback(self):
         self.rollbacks += 1
+        self.events.append(("rollback", None))
+        if self._tx_snapshot is not None:
+            job, item, item_updates, batch_updates, job_upserts = self._tx_snapshot
+            self.job = job
+            self.item = item
+            self.item_updates = item_updates
+            self.batch_updates = batch_updates
+            self.job_upserts = job_upserts
+        self._tx_snapshot = None
 
     def close(self):
         pass
@@ -186,6 +210,8 @@ class FakeConnection:
             if self.item is None:
                 return []
             return [dict(self.item)]
+        if low.startswith("select") and "from hmcc_batch" in low and "for update" in low:
+            return [{"id": int(params[0])}]
         if low.startswith("update hmcc_item set captured_at"):
             keys = [
                 "captured_at",
