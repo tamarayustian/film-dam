@@ -23,6 +23,7 @@ import cv2
 import numpy as np
 
 from .. import queue
+from . import group_duplicates
 
 DEFAULT_TIMEZONE = "Asia/Hong_Kong"
 VIDEO_EXTENSIONS = {"mp4", "mov"}
@@ -773,15 +774,11 @@ def process(job: dict[str, Any], ctx: Any) -> dict[str, Any]:
 
         group_dedupe_key = None
         if analysis_state == "ready":
-            group_dedupe_key = f"group_duplicates:{event_id}"
-            queue.enqueue_job(
-                ctx.conn,
-                "group_duplicates",
-                {"event_id": event_id},
-                group_dedupe_key,
+            group_dedupe_key = group_duplicates.recompute_if_needed(
+                event_id,
+                conn=ctx.conn,
                 priority=50,
                 max_attempts=3,
-                cursor=cursor,
             )
 
         ctx.conn.commit()

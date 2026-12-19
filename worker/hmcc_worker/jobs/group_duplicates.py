@@ -55,7 +55,13 @@ import cv2
 import numpy as np
 
 from .. import queue
-from . import analyze_item
+
+
+def _analyze_module():
+    """Lazy import avoids jobs/__init__ <-> analyze_item <-> group_duplicates cycle."""
+    from . import analyze_item
+
+    return analyze_item
 
 # ---------------------------------------------------------------------------
 # SQL (hmcc_* writes only; resource_clip_vector is read-only)
@@ -557,10 +563,18 @@ def request_clip_vector(
     return vector
 
 
+class _VideoSkip(Exception):
+    """Permanent per-item video/media failure: skip item, do not retry event."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
 def _encode_jpeg_frame(frame: np.ndarray) -> bytes:
     ok, buffer = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 90])
     if not ok:
-        raise RuntimeError("failed to encode sampled video frame")
+        raise _VideoSkip("video_frame_encode_failed")
     return bytes(buffer.tobytes())
 
 
@@ -639,9 +653,10 @@ def _extension_for_item(row: Mapping[str, Any]) -> str:
 
 
 def _media_kind(ext: str) -> str:
-    if ext in analyze_item.VIDEO_EXTENSIONS:
+    analyze_module = _analyze_module()
+    if ext in analyze_module.VIDEO_EXTENSIONS:
         return "video"
-    if ext in analyze_item.IMAGE_EXTENSIONS:
+    if ext in analyze_module.IMAGE_EXTENSIONS:
         return "image"
     return "image"
 
@@ -684,7 +699,14 @@ def _prepare_video_vectors(
     cursor: Any,
     temp_paths: list[Path],
 ) -> tuple[list[np.ndarray], float]:
-    """Load stored frame vectors or sample frames and call local CLIP."""
+    """Load stored frame vectors or sample frames and call local CLIP.
+
+    Permanent per-item media problems (missing original, ffprobe/ffmpeg
+    failure, no duration, no frames) raise ``_VideoSkip`` so the event skips
+    that item with a diagnostic. Local CLIP/network/HTTP failures propagate as
+    ``RuntimeError`` so the queue retries and the transaction rolls back.
+    """
+    analyze_module = _analyze_module()
     config = ctx.config
     resource_id = int(item["resource_id"])
     max_frames = max(1, int(getattr(config, "dup_video_frames", 8) or 8))
@@ -697,11 +719,11 @@ def _prepare_video_vectors(
             # Duration from probe when metadata/flags lacked it; keep start-only
             # proximity if probing is unavailable rather than failing grouping.
             try:
-                temp_path, _ = analyze_item._materialize_original(
+                temp_path, _ = analyze_module._materialize_original(
                     ctx, resource_id, ext
                 )
                 temp_paths.append(temp_path)
-                probe = analyze_item._ffprobe(temp_path)
+                probe = analyze_module._ffprobe(temp_path)
                 if probe:
                     duration = _probe_duration_s(probe)
             except Exception:
@@ -711,36 +733,38 @@ def _prepare_video_vectors(
     # No stored frame vectors: materialize read-only original, ffmpeg sample
     # evenly spaced frames and request embeddings from the local CLIP service.
     try:
-        temp_path, _ = analyze_item._materialize_original(ctx, resource_id, ext)
+        temp_path, _ = analyze_module._materialize_original(ctx, resource_id, ext)
     except Exception as exc:
-        raise RuntimeError(
-            f"video resource {resource_id} original unavailable for frame sampling"
-        ) from exc
+        raise _VideoSkip("video_original_unavailable") from exc
     temp_paths.append(temp_path)
-    probe = analyze_item._ffprobe(temp_path)
+    probe = analyze_module._ffprobe(temp_path)
     if not probe:
-        raise RuntimeError(f"video resource {resource_id} unreadable (ffprobe)")
+        raise _VideoSkip("video_unreadable")
     probed_duration = _probe_duration_s(probe)
     if probed_duration > 0:
         duration = probed_duration
     if duration <= 0:
-        raise RuntimeError(f"video resource {resource_id} has no usable duration")
-    frames = analyze_item._sample_video_frames(temp_path, duration, max_frames)
+        raise _VideoSkip("video_no_duration")
+    try:
+        frames = analyze_module._sample_video_frames(temp_path, duration, max_frames)
+    except Exception as exc:
+        raise _VideoSkip("video_frame_sampling_failed") from exc
     if not frames:
-        raise RuntimeError(f"video resource {resource_id} produced no sampled frames")
+        raise _VideoSkip("video_no_frames")
     frames = frames[:max_frames]
     vectors: list[np.ndarray] = []
-    for index, frame in enumerate(frames):
+    for frame in frames:
         image_bytes = _encode_jpeg_frame(frame)
+        # Transient CLIP/network/HTTP errors intentionally propagate.
         vector = request_clip_vector(
             image_bytes,
             clip_url=str(getattr(config, "clip_url", "")),
             timeout=float(getattr(config, "clip_timeout_s", 30.0) or 30.0),
-            filename=f"frame.jpg",
+            filename="frame.jpg",
         )
         vectors.append(np.asarray(vector, dtype=np.float64))
     if not vectors:
-        raise RuntimeError(f"video resource {resource_id} produced no frame vectors")
+        raise _VideoSkip("video_no_frames")
     return vectors, duration
 
 
@@ -866,10 +890,10 @@ def _run_key(
         sort_keys=True,
         separators=(",", ":"),
     )
-    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
-    # Unique per run (uuid suffix) with a deterministic content prefix so the
-    # grouping output itself remains reproducible for identical input.
-    return f"ev{int(event_id)}-{digest}-{uuid.uuid4().hex[:16]}"[:64]
+    # Deterministic content hash over event id + thresholds + sorted groups and
+    # member scores. Identical reruns store the identical run_key; run_id is the
+    # unique per-run identifier.
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:64]
 
 
 # ---------------------------------------------------------------------------
@@ -908,6 +932,7 @@ def process(job: dict[str, Any], ctx: Any) -> dict[str, Any]:
         vectors: dict[int, Any] = {}
         skipped_missing_time = 0
         skipped_missing_vectors = 0
+        skipped_unreadable_video = 0
 
         for row in rows:
             item_id = int(row.get("id") or row.get("item_id"))
@@ -925,9 +950,13 @@ def process(job: dict[str, Any], ctx: Any) -> dict[str, Any]:
                 continue
 
             if kind == "video":
-                frame_vectors, probed_duration = _prepare_video_vectors(
-                    ctx, row, ext, cursor, temp_paths
-                )
+                try:
+                    frame_vectors, probed_duration = _prepare_video_vectors(
+                        ctx, row, ext, cursor, temp_paths
+                    )
+                except _VideoSkip:
+                    skipped_unreadable_video += 1
+                    continue
                 if item_duration_s(row) <= 0 and probed_duration > 0:
                     row["duration_s"] = probed_duration
                 vectors[item_id] = frame_vectors
@@ -984,7 +1013,11 @@ def process(job: dict[str, Any], ctx: Any) -> dict[str, Any]:
         ctx.conn.commit()
 
         members = sum(len(group["item_ids"]) for group in persisted_groups)
-        skipped = skipped_missing_time + skipped_missing_vectors
+        skipped = (
+            skipped_missing_time
+            + skipped_missing_vectors
+            + skipped_unreadable_video
+        )
         return {
             "event_id": event_id,
             "run_id": run_id,
@@ -997,6 +1030,7 @@ def process(job: dict[str, Any], ctx: Any) -> dict[str, Any]:
             "skipped": skipped,
             "skipped_missing_vectors": skipped_missing_vectors,
             "skipped_missing_time": skipped_missing_time,
+            "skipped_unreadable_video": skipped_unreadable_video,
             "split_components": split_components,
             "group_ids": [group["group_id"] for group in persisted_groups],
         }
@@ -1022,17 +1056,21 @@ def process(job: dict[str, Any], ctx: Any) -> dict[str, Any]:
 # Recompute trigger used by analysis / clock-offset changes
 # ---------------------------------------------------------------------------
 def recompute_if_needed(
-    conn: Any,
     event_id: int,
+    conn: Any | None = None,
     *,
     reason: str | None = None,
     priority: int = 50,
     max_attempts: int = 3,
+    config: Any | None = None,
 ) -> str:
     """Enqueue a deduped ``group_duplicates`` job (requeues terminal jobs).
 
-    Callers own the transaction/commit around this helper (the queue helper
-    upserts into ``hmcc_job`` and does not commit).
+    ``recompute_if_needed(event_id)`` opens and closes its own worker DB
+    connection from the environment when ``conn`` is omitted. When a caller
+    passes an existing ``conn`` (e.g. ``analyze_item`` inside its item
+    transaction, or an offset update), the upsert participates in that
+    transaction and the caller commits/rolls back.
     """
     try:
         event_pk = int(event_id)
@@ -1044,12 +1082,41 @@ def recompute_if_needed(
     if reason:
         payload["reason"] = str(reason)
     dedupe_key = f"group_duplicates:{event_pk}"
-    queue.enqueue_job(
-        conn,
-        "group_duplicates",
-        payload,
-        dedupe_key,
-        priority=priority,
-        max_attempts=max_attempts,
-    )
+
+    if conn is not None:
+        queue.enqueue_job(
+            conn,
+            "group_duplicates",
+            payload,
+            dedupe_key,
+            priority=priority,
+            max_attempts=max_attempts,
+        )
+        return dedupe_key
+
+    from .. import db
+    from ..config import Config
+
+    own_conn = db.connect(config or Config.from_env())
+    try:
+        queue.enqueue_job(
+            own_conn,
+            "group_duplicates",
+            payload,
+            dedupe_key,
+            priority=priority,
+            max_attempts=max_attempts,
+        )
+        own_conn.commit()
+    except Exception:
+        try:
+            own_conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        try:
+            own_conn.close()
+        except Exception:
+            pass
     return dedupe_key

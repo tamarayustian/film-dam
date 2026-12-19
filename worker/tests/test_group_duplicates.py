@@ -18,7 +18,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from conftest import LocalLayout, make_mp4
+from conftest import FakeConnection, LocalLayout, make_jpeg, make_mp4
 
 
 # ---------------------------------------------------------------------------
@@ -562,6 +562,13 @@ def test_two_near_identical_photos_5s_apart_form_one_group(tmp_path):
     assert len(conn.runs) == 1
     assert conn.runs[0]["event_id"] == 7
     assert conn.runs[0]["run_key"]
+    # Identical rerun stores the identical deterministic run_key.
+    result_again = run_job(ctx, 7)
+    assert result_again["run_key"] == result["run_key"]
+    assert len(result_again["run_key"]) <= 64
+    assert len(conn.runs) == 2
+    assert conn.runs[1]["run_key"] == conn.runs[0]["run_key"]
+    assert list(conn.groups_for_current_event(7)) == [(1, 2)]
 
 
 def test_same_scene_600s_apart_not_grouped(tmp_path):
@@ -666,7 +673,8 @@ def test_rerun_replaces_groups_and_preserves_human_review_decisions(tmp_path):
     assert [m["item_id"] for m in conn.members] == [1, 4]
     assert len(conn.runs) == 2
     assert conn.runs[-1]["id"] == 2
-    assert conn.runs[-1]["run_key"] != conn.runs[0]["run_key"]
+    assert conn.runs[-1]["run_key"]
+    assert len(conn.runs[-1]["run_key"]) <= 64
     # No SQL statement ever wrote hmcc_item or core tables.
     writes = [
         " ".join(sql.split()).lower()
@@ -715,10 +723,9 @@ def test_large_chained_graph_handled_deterministically(tmp_path):
     assert all(2 <= len(key) <= 8 for key in groups1)
     assert sum(len(key) for key in groups1) == 30
     assert sorted(i for key in groups1 for i in key) == list(range(1, 31))
-    # Deterministic grouping output; run keys are unique per run with a
-    # deterministic content-hash prefix.
-    assert result1["run_key"] != result2["run_key"]
-    assert result1["run_key"][:-16] == result2["run_key"][:-16]
+    # Deterministic grouping output and deterministic run_key across identical reruns.
+    assert result1["run_key"] == result2["run_key"]
+    assert conn1.runs[0]["run_key"] == conn2.runs[0]["run_key"]
     assert len(result1["run_key"]) <= 64
 
 
@@ -770,7 +777,7 @@ def test_recompute_if_needed_enqueues_deduped_requeue_job(tmp_path):
 
     conn = FakeDuplicateConnection(items=[])
     key = group_duplicates.recompute_if_needed(
-        conn, 77, reason="clock_offset_changed"
+        77, conn=conn, reason="clock_offset_changed"
     )
     assert key == "group_duplicates:77"
     assert len(conn.job_upserts) == 1
@@ -785,6 +792,140 @@ def test_recompute_if_needed_enqueues_deduped_requeue_job(tmp_path):
         "reason": "clock_offset_changed",
     }
     assert params[2] == "group_duplicates:77"
+    # Caller-owned connection is not committed by the helper.
+    assert conn.commits == 0
+
+
+def test_recompute_if_needed_event_id_only_opens_connection_from_env(monkeypatch):
+    from hmcc_worker.jobs import group_duplicates
+
+    class CountingConn(FakeDuplicateConnection):
+        def __init__(self):
+            super().__init__(items=[])
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    fake_conn = CountingConn()
+    captured_configs = []
+    calls = []
+
+    def fake_connect(cfg):
+        captured_configs.append(cfg)
+        calls.append(cfg)
+        return fake_conn
+
+    monkeypatch.setattr("hmcc_worker.db.connect", fake_connect)
+    monkeypatch.setenv("HMCC_DB_HOST", "env-db-host")
+    monkeypatch.setenv("HMCC_DB_USER", "env-user")
+    monkeypatch.setenv("HMCC_DB_PASSWORD", "env-pass")
+    monkeypatch.setenv("HMCC_DB_NAME", "env-db")
+
+    key = group_duplicates.recompute_if_needed(88)
+    assert key == "group_duplicates:88"
+    assert len(calls) == 1
+    assert captured_configs[0].db_host == "env-db-host"
+    assert captured_configs[0].db_user == "env-user"
+    assert captured_configs[0].db_name == "env-db"
+    assert len(fake_conn.job_upserts) == 1
+    assert json.loads(fake_conn.job_upserts[0]["params"][1]) == {"event_id": 88}
+    assert fake_conn.job_upserts[0]["params"][2] == "group_duplicates:88"
+    assert fake_conn.commits == 1
+    assert fake_conn.closed is True
+
+
+def test_analyze_item_ready_wires_recompute_if_needed(tmp_path, monkeypatch):
+    from hmcc_worker.context import WorkerContext
+    from hmcc_worker.jobs import analyze_item, group_duplicates
+    from hmcc_worker.storage import LocalFilestoreStorage
+
+    layout = LocalLayout(tmp_path / "filestore")
+    ref = 42
+    src = make_jpeg(tmp_path / "photo.jpg", exif_datetime="2026:04:05 16:20:25")
+    layout.original_path(ref, "jpg").write_bytes(src.read_bytes())
+    preview = make_jpeg(tmp_path / "preview.jpg", exif_datetime=None)
+    layout.preview_path(ref, "scr", "jpg").write_bytes(preview.read_bytes())
+
+    row = {
+        "item_id": 10,
+        "id": 10,
+        "resource_id": ref,
+        "event_id": 77,
+        "batch_id": 3,
+        "original_filename": "Camera A 001.jpg",
+        "mime": "image/jpeg",
+        "captured_at": None,
+        "captured_at_raw": None,
+        "time_source": None,
+        "analysis_state": "pending",
+        "review_state": "pending",
+        "clock_offset_seconds": 0,
+        "event_timezone": "Asia/Hong_Kong",
+        "resource_extension": "jpg",
+    }
+    cfg = make_config(tmp_path)
+    conn = FakeConnection(item=row)
+    storage = LocalFilestoreStorage(
+        root=cfg.filestore_path,
+        scramble_key=cfg.filestore_scramble_key,
+        evenspread=cfg.filestore_evenspread,
+        metadata_provider=lambda rid: {"file_extension": "jpg"},
+    )
+    ctx = WorkerContext(config=cfg, storage=storage, conn=conn, worker_id="test-worker")
+
+    calls = []
+    original = group_duplicates.recompute_if_needed
+
+    def spy(event_id, conn=None, **kwargs):
+        calls.append({"event_id": event_id, "conn": conn, "kwargs": kwargs})
+        return original(event_id, conn=conn, **kwargs)
+
+    monkeypatch.setattr(group_duplicates, "recompute_if_needed", spy)
+    job = {
+        "id": 1,
+        "type": "analyze_item",
+        "payload_json": json.dumps({"item_id": 10}),
+    }
+    result = analyze_item.process(job, ctx)
+    assert result["analysis_state"] == "ready"
+    assert len(calls) == 1
+    assert calls[0]["event_id"] == 77
+    assert calls[0]["conn"] is conn
+    assert calls[0]["kwargs"] == {"priority": 50, "max_attempts": 3}
+    assert len(conn.job_upserts) == 1
+    params = conn.job_upserts[0]["params"]
+    assert params[0] == "group_duplicates"
+    assert json.loads(params[1]) == {"event_id": 77}
+    assert params[2] == "group_duplicates:77"
+    assert result["group_duplicates_dedupe_key"] == "group_duplicates:77"
+    assert result["group_duplicates_enqueued"] is True
+
+
+def test_unreadable_video_skipped_while_valid_duplicates_still_grouped(tmp_path):
+    layout = LocalLayout(tmp_path / "filestore")
+    video_ref = 3003
+    layout.original_path(video_ref, "mp4").write_bytes(b"not a real video file")
+    items = [
+        photo_item(1, "2026-04-05 16:20:00"),
+        photo_item(2, "2026-04-05 16:20:05"),
+        video_item(3, "2026-04-05 16:20:02", duration=10, resource_id=video_ref),
+    ]
+    vectors = {
+        1001: [clip_row(1001, None, (1.0, 0.0, 0.0))],
+        1002: [clip_row(1002, None, (1.0, 0.0, 0.0))],
+        # No stored vectors for video -> worker materializes/probes, sees garbage.
+    }
+    conn = FakeDuplicateConnection(items=items, clip_vectors=vectors)
+    ctx = make_context(conn, tmp_path, dup_video_frames=2)
+    result = run_job(ctx, 7)
+    assert result["groups"] == 1
+    assert list(conn.groups_for_current_event(7)) == [(1, 2)]
+    assert result["skipped_unreadable_video"] == 1
+    assert result["skipped_missing_vectors"] == 0
+    assert result["skipped"] == 1
+    assert conn.commits == 1
+    assert conn.rollbacks == 0
 
 
 # ---------------------------------------------------------------------------
@@ -890,12 +1031,23 @@ def test_video_clip_failure_propagates_and_rolls_back(tmp_path):
     try:
         items = [video_item(2, "2026-04-05 16:20:01", resource_id=video_ref)]
         conn = FakeDuplicateConnection(items=items, clip_vectors={})
+        # Pre-existing candidate rows must be restored by rollback on retryable failure.
+        conn.runs.append({"id": 9, "event_id": 7, "run_key": "old-run", "created_at": "old"})
+        conn.groups.append({"id": 9, "event_id": 7, "run_id": 9, "created_at": "old"})
+        conn.members.append({"group_id": 9, "item_id": 99, "similarity_score": 0.9})
+        before = (
+            [dict(r) for r in conn.runs],
+            [dict(g) for g in conn.groups],
+            [dict(m) for m in conn.members],
+        )
         ctx = make_context(conn, tmp_path, clip_url=server.url, dup_video_frames=1)
         with pytest.raises(RuntimeError, match="CLIP"):
             run_job(ctx, 7)
         assert conn.rollbacks == 1
         assert conn.commits == 0
-        assert conn.runs == []
+        assert conn.runs == before[0]
+        assert conn.groups == before[1]
+        assert conn.members == before[2]
     finally:
         server.close()
 
