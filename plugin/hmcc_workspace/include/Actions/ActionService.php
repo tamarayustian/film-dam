@@ -296,6 +296,9 @@ class ActionService
             }
 
             $actionsBefore = self::currentActionTags($resourceId, $field);
+            $previousOwned = ((int) ($row['node_owned'] ?? 0)) === 1 ? 1 : 0;
+            $nodeOwnedAfter = 0;
+            $ownershipTransferredTo = null;
             $beforeNodePresent = null;
             $nodeRef = 0;
             $nodeAdded = false;
@@ -312,48 +315,90 @@ class ActionService
                         Api::error('update_failed', 'Could not add the action tag to the resource', 500);
                     }
                     $nodeAdded = true;
+                    // This approval created the node on the resource, so it owns it.
+                    $nodeOwnedAfter = 1;
+                } else {
+                    // Node already existed (manual tag or another approval): never
+                    // claim ownership for a fresh approval. Re-approving the same
+                    // already-approved suggestion preserves its existing ownership.
+                    $nodeOwnedAfter = $previousStatus === 'approved' ? $previousOwned : 0;
+                    $nodeKept = true;
                 }
                 ps_query(
                     "UPDATE hmcc_action_suggestion
-                        SET status = 'approved', reviewed_by = ?, reviewed_at = NOW()
+                        SET status = 'approved', node_owned = ?, reviewed_by = ?, reviewed_at = NOW()
                       WHERE id = ?",
-                    array('i', $userId, 'i', $suggestionId)
+                    array('i', $nodeOwnedAfter, 'i', $userId, 'i', $suggestionId)
                 );
             } else {
+                $existingNode = self::resolveExistingLabelNode($field, $label);
+                $nodeRef = $existingNode;
+                $beforeNodePresent = $existingNode > 0
+                    ? self::resourceHasNode($resourceId, $field, $existingNode)
+                    : false;
                 if ($previousStatus === 'approved') {
                     $otherRows = ps_query(
-                        "SELECT id FROM hmcc_action_suggestion
+                        "SELECT id, node_owned FROM hmcc_action_suggestion
                           WHERE resource_id = ? AND label = ? AND status = 'approved' AND id <> ?
+                          ORDER BY id ASC
                           FOR UPDATE",
                         array('i', $resourceId, 's', $label, 'i', $suggestionId)
                     );
                     $otherApprovedCount = count($otherRows);
-                    $existingNode = self::resolveExistingLabelNode($field, $label);
-                    $nodeRef = $existingNode;
-                    $beforeNodePresent = $existingNode > 0
-                        ? self::resourceHasNode($resourceId, $field, $existingNode)
-                        : false;
-                    if ($otherApprovedCount === 0) {
-                        if ($existingNode > 0 && $beforeNodePresent) {
-                            delete_resource_nodes($resourceId, array($existingNode), true);
-                            $nodeRemoved = true;
+                    if ($otherApprovedCount > 0) {
+                        if ($beforeNodePresent) {
+                            $nodeKept = true;
+                        }
+                        // If the leaving approval owned a suggestion-created node,
+                        // transfer ownership to a deterministic remaining approval
+                        // so the eventual last rejection can still remove it.
+                        if ($previousOwned === 1 && $beforeNodePresent) {
+                            $remainingOwner = null;
+                            foreach ($otherRows as $otherRow) {
+                                if ((int) ($otherRow['node_owned'] ?? 0) === 1) {
+                                    $remainingOwner = (int) $otherRow['id'];
+                                    break;
+                                }
+                            }
+                            if ($remainingOwner === null && count($otherRows) > 0) {
+                                $remainingOwner = (int) $otherRows[0]['id'];
+                                ps_query(
+                                    'UPDATE hmcc_action_suggestion SET node_owned = 1 WHERE id = ?',
+                                    array('i', $remainingOwner)
+                                );
+                                $ownershipTransferredTo = $remainingOwner;
+                            }
                         }
                     } else {
-                        $nodeKept = true;
+                        // No approved suggestions remain. Remove the node only when
+                        // a suggestion owned it; manual/pre-existing tags stay.
+                        if ($previousOwned === 1 && $beforeNodePresent && $existingNode > 0) {
+                            delete_resource_nodes($resourceId, array($existingNode), true);
+                            $nodeRemoved = true;
+                        } elseif ($beforeNodePresent) {
+                            $nodeKept = true;
+                        }
                     }
+                } elseif ($beforeNodePresent) {
+                    // Rejecting/resetting a non-approved suggestion never removes an
+                    // existing node (manual or approved by something else).
+                    $nodeKept = true;
                 }
+                // Leaving approved state always clears this suggestion's ownership
+                // (transferred above when another approval remains).
+                $nodeOwnedAfter = 0;
                 if ($decision === 'pending') {
-                    // Undo: clear reviewer fields; audit retains prior reviewer.
+                    // Undo: clear reviewer/ownership fields; audit retains prior reviewer.
                     ps_query(
                         "UPDATE hmcc_action_suggestion
-                            SET status = 'pending', reviewed_by = NULL, reviewed_at = NULL
+                            SET status = 'pending', node_owned = 0, reviewed_by = NULL, reviewed_at = NULL
                           WHERE id = ?",
                         array('i', $suggestionId)
                     );
                 } else {
                     ps_query(
                         "UPDATE hmcc_action_suggestion
-                            SET status = 'rejected', reviewed_by = ?, reviewed_at = NOW()
+                            SET status = 'rejected', node_owned = 0, reviewed_by = ?, reviewed_at = NOW()
                           WHERE id = ?",
                         array('i', $userId, 'i', $suggestionId)
                     );
@@ -401,6 +446,9 @@ class ActionService
                 'node_added' => $nodeAdded,
                 'node_removed' => $nodeRemoved,
                 'node_kept' => $nodeKept,
+                'node_owned_before' => $previousOwned,
+                'node_owned_after' => $nodeOwnedAfter,
+                'ownership_transferred_to' => $ownershipTransferredTo,
                 'other_approved_remaining' => $otherApprovedCount,
                 'reviewed_by' => $decision === 'pending' ? null : $userId,
             );
@@ -434,6 +482,9 @@ class ActionService
                 'node_added' => $nodeAdded,
                 'node_removed' => $nodeRemoved,
                 'node_kept' => $nodeKept,
+                'node_owned_before' => $previousOwned,
+                'node_owned' => $nodeOwnedAfter,
+                'ownership_transferred_to' => $ownershipTransferredTo,
                 'actions' => $actionsAfter,
                 'audit_id' => $auditId,
             );

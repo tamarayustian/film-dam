@@ -64,7 +64,7 @@ function hmcc_not_null_constraints(): array
         'hmcc_item' => array('resource_id', 'event_id', 'batch_id', 'original_filename', 'file_sha256', 'analysis_state', 'review_state', 'deferred'),
         'hmcc_duplicate_run' => array('event_id'),
         'hmcc_duplicate_group' => array('event_id', 'run_id'),
-        'hmcc_action_suggestion' => array('resource_id', 'label', 'provider', 'prompt_version', 'status'),
+        'hmcc_action_suggestion' => array('resource_id', 'label', 'provider', 'prompt_version', 'status', 'node_owned'),
         'hmcc_person' => array('status'),
         'hmcc_face_observation' => array('resource_id', 'source', 'embedding_blob'),
         'hmcc_face_cluster' => array('status'),
@@ -91,6 +91,7 @@ function hmcc_apply_schema_constraints(): void
         }
     }
     hmcc_ensure_event_quarantine_deadline();
+    hmcc_ensure_action_suggestion_node_owned();
 }
 
 /**
@@ -140,6 +141,61 @@ function hmcc_ensure_event_quarantine_deadline(): void
         -1,
         false
     );
+}
+
+/**
+ * Ensure hmcc_action_suggestion.node_owned exists as NOT NULL DEFAULT 0
+ * (idempotent backstop for existing installs; CheckDBStruct also adds it from
+ * dbstruct when missing). Owners are human-approved suggestions that actually
+ * added the shared core node, so rejecting/resetting suggestions never removes
+ * manual pre-existing tags.
+ */
+function hmcc_ensure_action_suggestion_node_owned(): void
+{
+    $rows = ps_query(
+        "SELECT IS_NULLABLE, COLUMN_DEFAULT
+           FROM information_schema.columns
+          WHERE table_schema = DATABASE()
+            AND table_name = 'hmcc_action_suggestion'
+            AND column_name = 'node_owned'
+          LIMIT 1",
+        array(),
+        '',
+        -1,
+        false
+    );
+    if (count($rows) === 0) {
+        ps_query(
+            "ALTER TABLE `hmcc_action_suggestion`
+                ADD COLUMN `node_owned` TINYINT(1) NOT NULL DEFAULT 0 AFTER `analysis_run`",
+            array(),
+            '',
+            -1,
+            false
+        );
+        return;
+    }
+    $nullable = strtoupper((string) ($rows[0]['IS_NULLABLE'] ?? '')) === 'YES';
+    $default = (string) ($rows[0]['COLUMN_DEFAULT'] ?? '');
+    if ($nullable || $default !== '0') {
+        if ($nullable) {
+            ps_query(
+                'UPDATE hmcc_action_suggestion SET node_owned = 0 WHERE node_owned IS NULL',
+                array(),
+                '',
+                -1,
+                false
+            );
+        }
+        ps_query(
+            'ALTER TABLE `hmcc_action_suggestion`
+                MODIFY COLUMN `node_owned` TINYINT(1) NOT NULL DEFAULT 0',
+            array(),
+            '',
+            -1,
+            false
+        );
+    }
 }
 
 function hmcc_ensure_unique_index(string $table, string $name, array $columns): void

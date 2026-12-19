@@ -200,6 +200,14 @@ function test_actionservice()
         setup_user(get_user(1));
 
         // --- disposable action field + taxonomy reset ----------------------
+        $nodeOwnedCol = ps_query("SHOW COLUMNS FROM hmcc_action_suggestion LIKE 'node_owned'", array());
+        test_assert(
+            count($nodeOwnedCol) === 1
+                && strtoupper((string) ($nodeOwnedCol[0]['Null'] ?? '')) === 'NO'
+                && (string) ($nodeOwnedCol[0]['Default'] ?? '') === '0',
+            'hmcc_action_suggestion.node_owned should exist as NOT NULL DEFAULT 0, got '
+                . var_export($nodeOwnedCol, true)
+        );
         $actionField = (int) create_resource_type_field(
             'HMCC ActionService Actions ' . $token,
             0,
@@ -399,8 +407,10 @@ function test_actionservice()
         test_assert(
             $approvedRow['status'] === 'approved'
                 && (int) $approvedRow['reviewed_by'] === $actionUser
-                && $approvedRow['reviewed_at'] !== null,
-            'approved suggestion should persist status/reviewer/timestamp, got ' . var_export($approvedRow, true)
+                && $approvedRow['reviewed_at'] !== null
+                && (int) $approvedRow['node_owned'] === 1
+                && ($approveResult['node_owned'] ?? null) === 1,
+            'approved suggestion should persist status/reviewer/timestamp and own a newly added node, got ' . var_export($approvedRow, true)
         );
         test_assert(
             hmcc_actions_test_label_node_ref('smiling') === $smilingNode
@@ -430,6 +440,8 @@ function test_actionservice()
                 && ($auditApprove['details']['before']['status'] ?? null) === 'pending'
                 && ($auditApprove['details']['after']['status'] ?? null) === 'approved'
                 && ($auditApprove['details']['node_added'] ?? false) === true
+                && ($auditApprove['details']['node_owned_before'] ?? null) === 0
+                && ($auditApprove['details']['node_owned_after'] ?? null) === 1
                 && (int) ($auditApprove['details']['node_ref'] ?? 0) === $smilingNode,
             'approve audit should record before/after status and node change, got '
                 . var_export($auditApprove, true)
@@ -463,9 +475,10 @@ function test_actionservice()
         test_assert(
             $soleReject['status'] === 'rejected'
                 && ($soleReject['node_removed'] ?? false) === true
+                && (int) hmcc_actions_test_suggestion($sApprove)['node_owned'] === 0
                 && !in_array($smilingNode, hmcc_actions_test_nodes($res['A'], $actionField), true)
                 && hmcc_actions_test_search_refs($titles['A'], 'smiling') === array(),
-            'rejecting the only approved suggestion should remove the node and search result, got '
+            'rejecting the only approved suggestion should remove the owned node and search result, got '
                 . var_export($soleReject, true)
         );
 
@@ -476,17 +489,19 @@ function test_actionservice()
         $worshipNode = (int) $lifeApprove['node_ref'];
         test_assert(
             $worshipNode > 0
+                && (int) hmcc_actions_test_suggestion($sLife)['node_owned'] === 1
                 && in_array($worshipNode, hmcc_actions_test_nodes($res['C'], $actionField), true)
                 && in_array($res['C'], hmcc_actions_test_search_refs($titles['C'], 'worship'), true),
-            'first approve in lifecycle should add node and search result'
+            'first approve in lifecycle should own/add node and search result'
         );
         $lifeReject = \Hmcc\Actions\ActionService::decide($sLife, 'rejected', $actionUser);
         test_assert(
             $lifeReject['status'] === 'rejected'
                 && ($lifeReject['node_removed'] ?? false) === true
+                && (int) hmcc_actions_test_suggestion($sLife)['node_owned'] === 0
                 && !in_array($worshipNode, hmcc_actions_test_nodes($res['C'], $actionField), true)
                 && hmcc_actions_test_search_refs($titles['C'], 'worship') === array(),
-            'reject after approve should remove node and search result'
+            'reject after approve should remove owned node and search result'
         );
         $lifePending = \Hmcc\Actions\ActionService::decide($sLife, 'pending', $actionUser);
         $lifePendingRow = hmcc_actions_test_suggestion($sLife);
@@ -494,14 +509,16 @@ function test_actionservice()
             $lifePending['status'] === 'pending'
                 && $lifePendingRow['reviewed_by'] === null
                 && $lifePendingRow['reviewed_at'] === null
+                && (int) $lifePendingRow['node_owned'] === 0
                 && hmcc_actions_test_nodes($res['C'], $actionField) === array(),
-            'reset to pending should clear reviewer/time and keep no node, got ' . var_export($lifePendingRow, true)
+            'reset to pending should clear reviewer/time/ownership and keep no node, got ' . var_export($lifePendingRow, true)
         );
         $lifeApprove2 = \Hmcc\Actions\ActionService::decide($sLife, 'approved', $actionUser);
         test_assert(
             $lifeApprove2['status'] === 'approved'
+                && (int) hmcc_actions_test_suggestion($sLife)['node_owned'] === 1
                 && in_array($worshipNode, hmcc_actions_test_nodes($res['C'], $actionField), true),
-            're-approve after pending should restore node'
+            're-approve after pending should re-own/restore node'
         );
         $lifePending2 = \Hmcc\Actions\ActionService::decide($sLife, 'pending', $actionUser);
         $lifePending2Row = hmcc_actions_test_suggestion($sLife);
@@ -510,9 +527,10 @@ function test_actionservice()
                 && ($lifePending2['node_removed'] ?? false) === true
                 && $lifePending2Row['reviewed_by'] === null
                 && $lifePending2Row['reviewed_at'] === null
+                && (int) $lifePending2Row['node_owned'] === 0
                 && hmcc_actions_test_nodes($res['C'], $actionField) === array()
                 && hmcc_actions_test_search_refs($titles['C'], 'worship') === array(),
-            'approved -> pending should remove node and clear reviewer/time'
+            'approved -> pending should remove owned node and clear reviewer/time/ownership'
         );
         test_assert(
             hmcc_actions_test_audit_count('actions.decide') === $auditBeforeLife + 5,
@@ -528,24 +546,32 @@ function test_actionservice()
         test_assert(
             $talkingNode > 0
                 && (int) $dApprove2['node_ref'] === $talkingNode
+                && (int) hmcc_actions_test_suggestion($sD1)['node_owned'] === 1
+                && (int) hmcc_actions_test_suggestion($sD2)['node_owned'] === 0
                 && in_array($talkingNode, hmcc_actions_test_nodes($res['D'], $actionField), true),
-            'two approvals for same label should share the taxonomy node'
+            'first approval should own the node and second approval should not claim ownership'
         );
         $dReject1 = \Hmcc\Actions\ActionService::decide($sD1, 'rejected', $actionUser);
         test_assert(
             $dReject1['status'] === 'rejected'
                 && ($dReject1['node_removed'] ?? true) === false
+                && ($dReject1['node_kept'] ?? false) === true
+                && (int) ($dReject1['ownership_transferred_to'] ?? 0) === $sD2
+                && (int) hmcc_actions_test_suggestion($sD1)['node_owned'] === 0
+                && (int) hmcc_actions_test_suggestion($sD2)['node_owned'] === 1
                 && in_array($talkingNode, hmcc_actions_test_nodes($res['D'], $actionField), true)
                 && in_array($res['D'], hmcc_actions_test_search_refs($titles['D'], 'talking'), true)
                 && hmcc_actions_test_suggestion($sD2)['status'] === 'approved',
-            'rejecting one of two approvals must keep node and other suggestion untouched'
+            'rejecting the owning approval while another remains must keep node and transfer ownership, got '
+                . var_export($dReject1, true)
         );
         $dReject2 = \Hmcc\Actions\ActionService::decide($sD2, 'rejected', $actionUser);
         test_assert(
             ($dReject2['node_removed'] ?? false) === true
+                && (int) hmcc_actions_test_suggestion($sD2)['node_owned'] === 0
                 && !in_array($talkingNode, hmcc_actions_test_nodes($res['D'], $actionField), true)
                 && hmcc_actions_test_search_refs($titles['D'], 'talking') === array(),
-            'rejecting the last remaining approval should remove node and search result'
+            'rejecting the last remaining owning approval should remove node and search result'
         );
 
         // --- manual tag independence ---------------------------------------
@@ -568,6 +594,110 @@ function test_actionservice()
                 && in_array($res['M'], hmcc_actions_test_search_refs($titles['M'], 'smiling'), true)
                 && in_array('smiling', $manualAfter['actions'] ?? array(), true),
             'rejecting a pending suggestion must not remove a manually added action tag'
+        );
+
+        // --- manual tag survives approve then reject/reset lifecycle --------
+        $sManualApprove = hmcc_actions_test_insert_suggestion($res['M'], 'smiling', 0.91, 'pending', 'manual-approve', 'v1');
+        $manualApprove = \Hmcc\Actions\ActionService::decide($sManualApprove, 'approved', $actionUser);
+        $manualApproveRow = hmcc_actions_test_suggestion($sManualApprove);
+        test_assert(
+            $manualApprove['status'] === 'approved'
+                && ($manualApprove['node_added'] ?? true) === false
+                && (int) ($manualApprove['node_owned'] ?? -1) === 0
+                && (int) $manualApproveRow['node_owned'] === 0
+                && in_array($smilingNode, hmcc_actions_test_nodes($res['M'], $actionField), true),
+            'approving a suggestion when the manual node already exists must not claim ownership, got '
+                . var_export($manualApprove, true)
+        );
+        $manualApproveAudit = hmcc_actions_test_latest_audit();
+        test_assert(
+            is_array($manualApproveAudit)
+                && ($manualApproveAudit['details']['node_added'] ?? null) === false
+                && ($manualApproveAudit['details']['node_owned_after'] ?? null) === 0
+                && ($manualApproveAudit['details']['before']['node_present'] ?? null) === true,
+            'audit for approval over existing manual node should record no node_added and no ownership, got '
+                . var_export($manualApproveAudit, true)
+        );
+        $manualRejectApproved = \Hmcc\Actions\ActionService::decide($sManualApprove, 'rejected', $actionUser);
+        test_assert(
+            $manualRejectApproved['status'] === 'rejected'
+                && ($manualRejectApproved['node_removed'] ?? true) === false
+                && ($manualRejectApproved['node_kept'] ?? false) === true
+                && (int) ($manualRejectApproved['node_owned'] ?? -1) === 0
+                && (int) hmcc_actions_test_suggestion($sManualApprove)['node_owned'] === 0
+                && in_array($smilingNode, hmcc_actions_test_nodes($res['M'], $actionField), true)
+                && in_array($res['M'], hmcc_actions_test_search_refs($titles['M'], 'smiling'), true),
+            'rejecting a suggestion approved over a manual tag must preserve the manual node and search, got '
+                . var_export($manualRejectApproved, true)
+        );
+        $manualRejectApprovedAudit = hmcc_actions_test_latest_audit();
+        test_assert(
+            is_array($manualRejectApprovedAudit)
+                && ($manualRejectApprovedAudit['details']['node_removed'] ?? null) === false
+                && ($manualRejectApprovedAudit['details']['node_kept'] ?? null) === true
+                && ($manualRejectApprovedAudit['details']['node_owned_before'] ?? null) === 0
+                && ($manualRejectApprovedAudit['details']['node_owned_after'] ?? null) === 0,
+            'audit for rejecting non-owned approval should record node kept and unchanged ownership, got '
+                . var_export($manualRejectApprovedAudit, true)
+        );
+
+        $sManualReset = hmcc_actions_test_insert_suggestion($res['M'], 'smiling', 0.89, 'pending', 'manual-reset', 'v1');
+        $manualResetApprove = \Hmcc\Actions\ActionService::decide($sManualReset, 'approved', $actionUser);
+        test_assert(
+            $manualResetApprove['status'] === 'approved'
+                && (int) ($manualResetApprove['node_owned'] ?? -1) === 0
+                && ($manualResetApprove['node_added'] ?? true) === false,
+            'second manual-over-existing approval should also remain unowned'
+        );
+        $manualReset = \Hmcc\Actions\ActionService::decide($sManualReset, 'pending', $actionUser);
+        $manualResetRow = hmcc_actions_test_suggestion($sManualReset);
+        test_assert(
+            $manualReset['status'] === 'pending'
+                && ($manualReset['node_removed'] ?? true) === false
+                && ($manualReset['node_kept'] ?? false) === true
+                && (int) $manualResetRow['node_owned'] === 0
+                && $manualResetRow['reviewed_by'] === null
+                && $manualResetRow['reviewed_at'] === null
+                && in_array($smilingNode, hmcc_actions_test_nodes($res['M'], $actionField), true)
+                && in_array($res['M'], hmcc_actions_test_search_refs($titles['M'], 'smiling'), true),
+            'resetting an approval to pending over a manual tag must preserve the manual node and search, got '
+                . var_export($manualReset, true)
+        );
+
+        $sManualTwo1 = hmcc_actions_test_insert_suggestion($res['M'], 'smiling', 0.85, 'pending', 'manual-two-1', 'v1');
+        $sManualTwo2 = hmcc_actions_test_insert_suggestion($res['M'], 'smiling', 0.83, 'pending', 'manual-two-2', 'v1');
+        $manualTwoApprove1 = \Hmcc\Actions\ActionService::decide($sManualTwo1, 'approved', $actionUser);
+        $manualTwoApprove2 = \Hmcc\Actions\ActionService::decide($sManualTwo2, 'approved', $actionUser);
+        test_assert(
+            (int) ($manualTwoApprove1['node_owned'] ?? -1) === 0
+                && (int) ($manualTwoApprove2['node_owned'] ?? -1) === 0
+                && (int) hmcc_actions_test_suggestion($sManualTwo1)['node_owned'] === 0
+                && (int) hmcc_actions_test_suggestion($sManualTwo2)['node_owned'] === 0,
+            'multiple approvals over a manual tag must all remain unowned'
+        );
+        $manualTwoReject1 = \Hmcc\Actions\ActionService::decide($sManualTwo1, 'rejected', $actionUser);
+        test_assert(
+            $manualTwoReject1['status'] === 'rejected'
+                && ($manualTwoReject1['node_removed'] ?? true) === false
+                && ($manualTwoReject1['node_kept'] ?? false) === true
+                && (int) ($manualTwoReject1['ownership_transferred_to'] ?? 0) === 0
+                && in_array($smilingNode, hmcc_actions_test_nodes($res['M'], $actionField), true)
+                && in_array($res['M'], hmcc_actions_test_search_refs($titles['M'], 'smiling'), true),
+            'rejecting first of two approvals over a manual tag must keep node without transferring ownership, got '
+                . var_export($manualTwoReject1, true)
+        );
+        $manualTwoReject2 = \Hmcc\Actions\ActionService::decide($sManualTwo2, 'rejected', $actionUser);
+        $manualAfterBoth = \Hmcc\Actions\ActionService::listForAsset($res['M'], $actionUser);
+        test_assert(
+            $manualTwoReject2['status'] === 'rejected'
+                && ($manualTwoReject2['node_removed'] ?? true) === false
+                && ($manualTwoReject2['node_kept'] ?? false) === true
+                && (int) ($manualTwoReject2['node_owned'] ?? -1) === 0
+                && in_array($smilingNode, hmcc_actions_test_nodes($res['M'], $actionField), true)
+                && in_array($res['M'], hmcc_actions_test_search_refs($titles['M'], 'smiling'), true)
+                && in_array('smiling', $manualAfterBoth['actions'] ?? array(), true),
+            'rejecting both approvals over a manual tag must leave the manual node/search intact, got '
+                . var_export($manualTwoReject2, true)
         );
 
         // --- pending list fixtures -----------------------------------------
