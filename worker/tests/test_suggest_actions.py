@@ -44,6 +44,7 @@ class FakeOllama:
         self.status = 200
         self.content: str = json.dumps({"labels": []})
         self.raw_payload: bytes | None = None
+        self.location: str | None = None
         self.handler = None
         self._lock = threading.Lock()
         service = self
@@ -85,6 +86,8 @@ class FakeOllama:
                     ).encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
+                if service.location is not None:
+                    self.send_header("Location", service.location)
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 try:
@@ -105,6 +108,7 @@ class FakeOllama:
         self.status = status
         self.content = content
         self.raw_payload = None
+        self.location = None
 
     def set_labels(self, labels: list[dict]):
         self.set_content(json.dumps({"labels": labels}))
@@ -112,6 +116,13 @@ class FakeOllama:
     def set_raw(self, raw: bytes, status: int = 200):
         self.status = status
         self.raw_payload = raw
+        self.location = None
+
+    def set_redirect(self, location: str, status: int = 302):
+        self.status = status
+        self.content = ""
+        self.raw_payload = b""
+        self.location = location
 
     def close(self):
         self.server.shutdown()
@@ -139,10 +150,17 @@ class FakeActionConnection:
         items: dict[int, dict] | None = None,
         hidden: set[int] | None = None,
         suggestions: list[dict] | None = None,
+        plugin_config: dict | None = None,
+        resource_collections: dict[int, set[int]] | None = None,
     ):
         self.resources = {int(k): dict(v) for k, v in (resources or {}).items()}
         self.items = {int(k): dict(v) for k, v in (items or {}).items()}
         self.hidden = {int(v) for v in (hidden or set())}
+        self.plugin_config = dict(plugin_config) if plugin_config is not None else None
+        self.resource_collections = {
+            int(k): {int(c) for c in v}
+            for k, v in (resource_collections or {}).items()
+        }
         self.suggestions = [dict(s) for s in (suggestions or [])]
         self._next_id = max([int(s.get("id") or 0) for s in self.suggestions] or [0]) + 1
         self.queries: list[tuple[str, object]] = []
@@ -197,9 +215,18 @@ class FakeActionConnection:
             rid = int(params[0])
             item = self.items.get(rid)
             return [dict(item)] if item else []
+        if low.startswith("select") and "from plugins" in low:
+            if self.plugin_config is None:
+                return []
+            return [{"config_json": json.dumps(self.plugin_config)}]
         if low.startswith("select") and "from collection_resource cr" in low:
             rid = int(params[0])
-            return [{"resource": rid}] if rid in self.hidden else []
+            configured = {int(v) for v in params[1:]}
+            if rid in self.hidden:
+                return [{"resource": rid}]
+            if self.resource_collections.get(rid, set()) & configured:
+                return [{"resource": rid}]
+            return []
         if low.startswith("select") and "from hmcc_action_suggestion" in low:
             rid = int(params[0])
             rows = [dict(s) for s in self.suggestions if int(s["resource_id"]) == rid]
@@ -333,6 +360,8 @@ def item_row(
     quarantined_at=None,
     original_filename: str = "photo.jpg",
     mime: str = "image/jpeg",
+    batch_status: str = "reviewed",
+    event_status: str = "finalized",
 ):
     return {
         "item_id": item_id,
@@ -343,6 +372,8 @@ def item_row(
         "quarantined_at": quarantined_at,
         "original_filename": original_filename,
         "mime": mime,
+        "batch_status": batch_status,
+        "event_status": event_status,
     }
 
 
@@ -446,9 +477,30 @@ def test_parse_action_response_rejects_malformed_or_unknown(raw):
 # ---------------------------------------------------------------------------
 # Ollama client + privacy gate
 # ---------------------------------------------------------------------------
+def _resolver(mapping: dict[str, list[str]], default: list[str] | None = None):
+    def resolve(host: str) -> list[str]:
+        if host in mapping:
+            return list(mapping[host])
+        if default is not None:
+            return list(default)
+        raise OSError(f"unresolved test host {host}")
+
+    return resolve
+
+
 def test_ollama_client_allows_local_and_private_endpoints():
     from hmcc_worker.ollama_client import OllamaClient
 
+    resolver = _resolver(
+        {
+            "localhost": ["127.0.0.1", "::1"],
+            "ollama": ["10.1.2.3"],
+            "ollama.internal": ["10.1.2.4"],
+            "gpu.local": ["192.168.1.20"],
+            "host.docker.internal": ["192.168.65.2"],
+            "ollama.church.example": ["10.1.2.5"],
+        }
+    )
     ok = [
         "http://localhost:11434",
         "http://127.0.0.1:11434",
@@ -464,11 +516,14 @@ def test_ollama_client_allows_local_and_private_endpoints():
         "http://[fd00::1]:11434",
     ]
     for endpoint in ok:
-        client = OllamaClient(endpoint, "vision-model", timeout_s=5)
+        client = OllamaClient(endpoint, "vision-model", timeout_s=5, resolver=resolver)
         assert client.endpoint == endpoint.rstrip("/")
 
     allowlisted = OllamaClient(
-        "https://ollama.church.example:11434", "vision-model", allowed_hosts=("ollama.church.example",)
+        "https://ollama.church.example:11434",
+        "vision-model",
+        timeout_s=5,
+        resolver=resolver,
     )
     assert allowlisted.endpoint == "https://ollama.church.example:11434"
 
@@ -493,8 +548,73 @@ def test_ollama_client_allows_local_and_private_endpoints():
 def test_ollama_client_rejects_public_or_invalid_endpoints(endpoint):
     from hmcc_worker.ollama_client import ActionConfigError, OllamaClient
 
+    resolver = _resolver({}, default=["93.184.216.34"])
     with pytest.raises(ActionConfigError):
-        OllamaClient(endpoint, "vision-model", timeout_s=5)
+        OllamaClient(endpoint, "vision-model", timeout_s=5, resolver=resolver)
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "http://2130706433:11434",
+        "http://0x08080808:11434",
+        "http://0177.0.0.1:11434",
+        "http://017700000001:11434",
+        "http://127.1:11434",
+        "http://0x7f.0.0.1:11434",
+        "http://[::ffff:127.0.0.1]:11434",
+    ],
+)
+def test_ollama_client_rejects_ambiguous_numeric_hosts_without_dns(endpoint):
+    from hmcc_worker.ollama_client import ActionConfigError, OllamaClient
+
+    calls = []
+
+    def resolver(host: str):
+        calls.append(host)
+        return ["127.0.0.1"]
+
+    with pytest.raises(ActionConfigError):
+        OllamaClient(endpoint, "vision-model", timeout_s=5, resolver=resolver)
+    assert calls == []
+
+
+def test_ollama_client_requires_all_resolved_addresses_local_private():
+    from hmcc_worker.ollama_client import ActionConfigError, OllamaClient
+
+    # Mixed private + public resolved addresses are rejected fail-closed.
+    with pytest.raises(ActionConfigError):
+        OllamaClient(
+            "http://ollama:11434",
+            "vision-model",
+            timeout_s=5,
+            resolver=_resolver({"ollama": ["10.0.0.5", "8.8.8.8"]}),
+        )
+    # A single-label host resolving to a public address is rejected.
+    with pytest.raises(ActionConfigError):
+        OllamaClient(
+            "http://ollama:11434",
+            "vision-model",
+            timeout_s=5,
+            resolver=_resolver({"ollama": ["203.0.113.10"]}),
+        )
+    # Resolution failure is fail-closed.
+    with pytest.raises(ActionConfigError):
+        OllamaClient(
+            "http://ollama:11434",
+            "vision-model",
+            timeout_s=5,
+            resolver=_resolver({}),
+        )
+    # Explicit allowlist host can resolve to a public address by operator choice.
+    allowlisted = OllamaClient(
+        "https://ollama.church.example:11434",
+        "vision-model",
+        timeout_s=5,
+        allowed_hosts=("ollama.church.example",),
+        resolver=_resolver({"ollama.church.example": ["203.0.113.10"]}),
+    )
+    assert allowlisted.endpoint == "https://ollama.church.example:11434"
 
 
 def test_ollama_client_requires_model_and_image_and_never_calls_on_config_error():
@@ -506,17 +626,73 @@ def test_ollama_client_requires_model_and_image_and_never_calls_on_config_error(
         calls.append((args, kwargs))
         raise AssertionError("opener must not be called")
 
+    local_resolver = _resolver({"localhost": ["127.0.0.1"]})
     with pytest.raises(ActionConfigError):
-        OllamaClient("http://localhost:11434", "", timeout_s=5)
+        OllamaClient("http://localhost:11434", "", timeout_s=5, resolver=local_resolver)
     with pytest.raises(ActionConfigError):
-        OllamaClient("http://localhost:11434", "   ", timeout_s=5)
+        OllamaClient("http://localhost:11434", "   ", timeout_s=5, resolver=local_resolver)
     with pytest.raises(ActionConfigError):
-        OllamaClient("http://example.com:11434", "vision-model", timeout_s=5, opener=opener)
+        OllamaClient(
+            "http://example.com:11434",
+            "vision-model",
+            timeout_s=5,
+            opener=opener,
+            resolver=_resolver({"example.com": ["93.184.216.34"]}),
+        )
     assert calls == []
-    client = OllamaClient("http://localhost:11434", "vision-model", timeout_s=5, opener=opener)
+    client = OllamaClient(
+        "http://localhost:11434",
+        "vision-model",
+        timeout_s=5,
+        opener=opener,
+        resolver=local_resolver,
+    )
     with pytest.raises(ActionConfigError):
         client.chat("prompt", b"")
     assert calls == []
+
+
+def test_ollama_client_blocks_redirects_without_following(ollama):
+    from hmcc_worker.ollama_client import OllamaClient, OllamaError
+
+    trap = FakeOllama()
+    try:
+        ollama.set_redirect(trap.url + "/api/chat")
+        client = OllamaClient(ollama.url, "test-model", timeout_s=5)
+        with pytest.raises(OllamaError):
+            client.chat("PROMPT-TEXT", b"\xff\xd8fake-jpeg")
+        assert len(ollama.requests) == 1
+        assert trap.requests == [], "redirect target must not be contacted"
+    finally:
+        trap.close()
+
+
+def test_ollama_client_ignores_environment_proxies(ollama, monkeypatch):
+    from hmcc_worker.ollama_client import OllamaClient
+
+    trap = FakeOllama()
+    try:
+        labels = [{"label": "smiling", "confidence": 0.9, "evidence": "smile"}]
+        ollama.set_labels(labels)
+        proxy_env = trap.url
+        for name in (
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ):
+            monkeypatch.setenv(name, proxy_env)
+        for name in ("NO_PROXY", "no_proxy"):
+            monkeypatch.delenv(name, raising=False)
+        client = OllamaClient(ollama.url, "test-model", timeout_s=5)
+        content = client.chat("PROMPT-TEXT", b"\xff\xd8fake-jpeg")
+        assert json.loads(content) == {"labels": labels}
+        assert len(ollama.requests) == 1
+        assert trap.requests == [], "environment proxy must not receive requests"
+    finally:
+        trap.close()
 
 
 def test_ollama_client_posts_chat_json_and_validates_response(ollama):
@@ -746,6 +922,15 @@ def test_video_samples_frames_aggregates_max_and_cleans_temp(
     def handler(record, idx):
         return 200, json.dumps(per_call[idx % len(per_call)])
 
+    created_dirs_first: list[Path] = []
+    real_mkdtemp = suggest_actions.tempfile.mkdtemp
+
+    def tracking_mkdtemp(*args, **kwargs):
+        path = real_mkdtemp(*args, **kwargs)
+        created_dirs_first.append(Path(path))
+        return path
+
+    monkeypatch.setattr(suggest_actions.tempfile, "mkdtemp", tracking_mkdtemp)
     # Middle call has an unknown label -> parser rejects (retry semantics).
     ollama.handler = handler
     conn = FakeActionConnection(
@@ -757,19 +942,20 @@ def test_video_samples_frames_aggregates_max_and_cleans_temp(
         run_suggest(ctx, resource_id=201, item_id=21)
     assert conn.suggestions == []
     assert conn.rollbacks >= 1 and conn.commits == 0
+    assert created_dirs_first and all(not p.exists() for p in created_dirs_first)
 
     # Fix the invalid label and rerun; per-label max + deterministic best evidence.
     per_call[1]["labels"][1] = {"label": "worship", "confidence": 0.88, "evidence": "singing"}
     ollama.requests.clear()
     created_dirs: list[Path] = []
-    real_mkdtemp = suggest_actions.tempfile.mkdtemp
+    real_mkdtemp2 = suggest_actions.tempfile.mkdtemp
 
-    def tracking_mkdtemp(*args, **kwargs):
-        path = real_mkdtemp(*args, **kwargs)
+    def tracking_mkdtemp2(*args, **kwargs):
+        path = real_mkdtemp2(*args, **kwargs)
         created_dirs.append(Path(path))
         return path
 
-    monkeypatch.setattr(suggest_actions.tempfile, "mkdtemp", tracking_mkdtemp)
+    monkeypatch.setattr(suggest_actions.tempfile, "mkdtemp", tracking_mkdtemp2)
     result = run_suggest(ctx, resource_id=201, item_id=21, event_id=7)
     assert result["skipped"] is False
     assert result["media_kind"] == "video"
@@ -991,6 +1177,8 @@ def test_transient_http_error_rolls_back_and_malformed_content_raises_parse_erro
         ({"review_state": "reject"}, {"archive": 0}, "rejected_or_quarantined"),
         ({"quarantined_at": "2026-04-05 12:00:00"}, {"archive": 0}, "rejected_or_quarantined"),
         ({"review_state": "pending"}, {"archive": 0}, "not_accepted"),
+        ({"batch_status": "void"}, {"archive": 0}, "batch_void"),
+        ({"event_status": "cancelled"}, {"archive": 0}, "event_cancelled"),
         ({}, {"archive": 1}, "resource_not_active"),
     ],
 )
@@ -1053,6 +1241,51 @@ def test_missing_resource_or_stale_item_id_or_hidden_collection_skipped(
     assert result4["skip_reason"] == "hidden_collection"
     assert conn3.suggestions == []
     assert ollama.requests == []
+
+
+def test_configured_hidden_collections_from_plugin_config_are_skipped(
+    tmp_path, layout, ollama
+):
+    from hmcc_worker.jobs import suggest_actions
+
+    make_jpeg(layout.preview_path(504, "scr"), width=800, height=600)
+    make_jpeg(layout.preview_path(505, "scr"), width=800, height=600)
+    plugin_config = {
+        "hmcc_staging_collection_id": 55,
+        "hmcc_quarantine_collection_id": "56",
+        "hmcc_review_collection_id": None,
+        "hmcc_library_collection_id": 99,
+    }
+    conn = FakeActionConnection(
+        resources={
+            504: {"file_extension": "jpg", "archive": 0},
+            505: {"file_extension": "jpg", "archive": 0},
+        },
+        items={504: item_row(504, item_id=54), 505: item_row(505, item_id=55)},
+        plugin_config=plugin_config,
+        resource_collections={504: {55}, 505: {99}},
+    )
+    ctx = make_ctx(conn, layout, ext="jpg", ollama_url=ollama.url)
+    ollama.set_labels([{"label": "praying", "confidence": 0.8, "evidence": "hands folded"}])
+    skipped = run_suggest(ctx, resource_id=504, item_id=54)
+    assert skipped["skipped"] is True
+    assert skipped["skip_reason"] == "hidden_collection"
+    assert conn.suggestions == []
+    assert conn.write_queries() == []
+    assert ollama.requests == []
+
+    # A resource only in the non-hidden library collection still processes.
+    processed = run_suggest(ctx, resource_id=505, item_id=55)
+    assert processed["skipped"] is False
+    assert processed["media_kind"] == "photo"
+    assert len(ollama.requests) == 1
+    assert len(conn.suggestions) == 1
+    assert conn.suggestions[0]["label"] == "praying"
+    # Plugin config is read with a best-effort query; hidden check includes ids.
+    plugin_queries = [
+        sql for sql, _params in conn.queries if "from plugins" in sql.lower()
+    ]
+    assert len(plugin_queries) == 2
 
 
 def test_malformed_payload_missing_resource_id_raises(tmp_path, layout):

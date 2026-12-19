@@ -9,14 +9,18 @@ job enqueueing.
 Eligibility
 -----------
 * Resource must exist and not be archived (``resource.archive = 0``).
-* If an ``hmcc_item`` row exists: ``review_state='keep'`` and
-  ``quarantined_at IS NULL`` are required; rejected/quarantined/pending items
-  are skipped with a diagnostic and no writes.
+* If an ``hmcc_item`` row exists: ``review_state='keep'``, ``quarantined_at
+  IS NULL``, batch not ``void`` and event not ``cancelled`` are required
+  (parity with PHP backfill acceptance); rejected/quarantined/pending/void/
+  cancelled items are skipped with a diagnostic and no writes.
 * If no ``hmcc_item`` row exists (existing library asset backfill): allowed
-  when the resource is active and not linked to a hidden ``_Review``/
-  ``_Quarantine`` collection; an explicit ``item_id`` in the payload with no
-  matching row is treated as a stale/missing item and skipped.
-* Hidden collections are always skipped.
+  when the resource is active and not linked to a hidden collection; an
+  explicit ``item_id`` in the payload with no matching row is treated as a
+  stale/missing item and skipped.
+* Hidden collections are always skipped: canonical ``_Review``/``_Quarantine``
+  collections plus configured hidden IDs from the ``hmcc_workspace`` plugin
+  config (``hmcc_staging_collection_id``, ``hmcc_quarantine_collection_id``,
+  ``hmcc_review_collection_id``).
 
 Media + privacy
 ---------------
@@ -91,18 +95,30 @@ LOAD_RESOURCE_SQL = (
 )
 LOAD_ITEM_SQL = (
     "SELECT i.id AS item_id, i.resource_id, i.event_id, i.review_state, "
-    "i.quarantined_at, i.original_filename, i.mime "
-    "FROM hmcc_item i WHERE i.resource_id = %s"
+    "i.quarantined_at, i.original_filename, i.mime, "
+    "b.status AS batch_status, e.status AS event_status "
+    "FROM hmcc_item i "
+    "LEFT JOIN hmcc_batch b ON b.id = i.batch_id "
+    "LEFT JOIN hmcc_event e ON e.id = i.event_id "
+    "WHERE i.resource_id = %s"
+)
+LOAD_PLUGIN_CONFIG_SQL = (
+    "SELECT config_json FROM plugins WHERE name = 'hmcc_workspace' LIMIT 1"
+)
+HIDDEN_CONFIG_KEYS = (
+    "hmcc_staging_collection_id",
+    "hmcc_quarantine_collection_id",
+    "hmcc_review_collection_id",
 )
 LOAD_HIDDEN_SQL = (
     "SELECT cr.resource FROM collection_resource cr "
     "JOIN collection c ON c.ref = cr.collection "
-    "WHERE cr.resource = %s AND c.name IN ('_Review','_Quarantine') LIMIT 1"
+    "WHERE cr.resource = %s AND (c.name IN ('_Review','_Quarantine')"
 )
 LOAD_SUGGESTIONS_SQL = (
     "SELECT id, label, status, provider, model, prompt_version, confidence, "
     "frame_time_seconds, evidence_note, analysis_run "
-    "FROM hmcc_action_suggestion WHERE resource_id = %s ORDER BY id ASC"
+    "FROM hmcc_action_suggestion WHERE resource_id = %s ORDER BY id ASC FOR UPDATE"
 )
 INSERT_SUGGESTION_SQL = (
     "INSERT INTO hmcc_action_suggestion "
@@ -266,6 +282,43 @@ def _frame_times(duration: float, max_frames: int) -> list[float]:
     ]
 
 
+def _configured_hidden_collection_ids(cursor: Any) -> list[int]:
+    """Read configured hidden collection IDs from hmcc_workspace plugin config."""
+    try:
+        cursor.execute(LOAD_PLUGIN_CONFIG_SQL)
+        row = cursor.fetchone()
+    except Exception:
+        return []
+    if not row:
+        return []
+    raw = row.get("config_json") if isinstance(row, dict) else None
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            raw = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return []
+    if not isinstance(raw, str) or not raw.strip():
+        return []
+    try:
+        decoded = json.loads(raw)
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(decoded, dict):
+        return []
+    ids: list[int] = []
+    for key in HIDDEN_CONFIG_KEYS:
+        value = decoded.get(key)
+        if isinstance(value, bool):
+            continue
+        try:
+            collection_id = int(value)
+        except (TypeError, ValueError):
+            continue
+        if collection_id > 0 and collection_id not in ids:
+            ids.append(collection_id)
+    return ids
+
+
 # ---------------------------------------------------------------------------
 # Job entry point
 # ---------------------------------------------------------------------------
@@ -378,13 +431,26 @@ def process(job: dict[str, Any], ctx: Any) -> dict[str, Any]:
             result["event_id"] = int(item_row.get("event_id") or payload_event_id or 0) or None
             if payload_item_id > 0 and item_pk != payload_item_id:
                 return skip("item_not_found")
+            event_status = str(item_row.get("event_status") or "")
+            batch_status = str(item_row.get("batch_status") or "")
+            if event_status == "cancelled":
+                return skip("event_cancelled")
+            if batch_status == "void":
+                return skip("batch_void")
             review_state = str(item_row.get("review_state") or "")
             if review_state == "reject" or item_row.get("quarantined_at") is not None:
                 return skip("rejected_or_quarantined")
             if review_state != "keep":
                 return skip("not_accepted")
 
-        cursor.execute(LOAD_HIDDEN_SQL, (resource_id,))
+        hidden_ids = _configured_hidden_collection_ids(cursor)
+        hidden_sql = LOAD_HIDDEN_SQL
+        hidden_params: list[Any] = [resource_id]
+        if hidden_ids:
+            hidden_sql += " OR cr.collection IN (" + ",".join(["%s"] * len(hidden_ids)) + ")"
+            hidden_params.extend(hidden_ids)
+        hidden_sql += ") LIMIT 1"
+        cursor.execute(hidden_sql, tuple(hidden_params))
         if cursor.fetchone():
             return skip("hidden_collection")
 
