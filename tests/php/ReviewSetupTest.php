@@ -50,7 +50,8 @@ function test_reviewsetup()
         $leadGroup = hmcc_review_test_create_group('HMCC Lead ' . $token, 'hmcc_manage_events,hmcc_review');
         $reviewerGroup = hmcc_review_test_create_group('HMCC Reviewer ' . $token, 'hmcc_review');
         $viewerGroup = hmcc_review_test_create_group('HMCC Viewer ' . $token, 's');
-        $fixtures['groups'] = array($leadGroup, $reviewerGroup, $viewerGroup);
+        $vOnlyGroup = hmcc_review_test_create_group('HMCC VOnly ' . $token, 's,v');
+        $fixtures['groups'] = array($leadGroup, $reviewerGroup, $viewerGroup, $vOnlyGroup);
 
         $leadUser = hmcc_review_test_create_user('hmcc_lead_' . strtolower($token), $leadGroup, 'HMCC Lead');
         $reviewerUser = hmcc_review_test_create_user('hmcc_reviewer_' . strtolower($token), $reviewerGroup, 'HMCC Reviewer');
@@ -219,6 +220,7 @@ function test_reviewsetup()
 
         test_assert(
             in_array($viewerGroup, $libraryGroups, true)
+                && in_array($vOnlyGroup, $libraryGroups, true)
                 && in_array($reviewerGroup, $libraryGroups, true)
                 && in_array($leadGroup, $libraryGroups, true),
             'Library collection should be shared with library viewers, reviewers and leads, got ' . json_encode($libraryGroups)
@@ -227,19 +229,24 @@ function test_reviewsetup()
             in_array($reviewerGroup, $reviewGroups, true)
                 && in_array($leadGroup, $reviewGroups, true)
                 && in_array($adminGroup, $reviewGroups, true)
-                && !in_array($viewerGroup, $reviewGroups, true),
-            '_Review should be restricted to reviewer/lead/admin groups, got ' . json_encode($reviewGroups)
+                && !in_array($viewerGroup, $reviewGroups, true)
+                && !in_array($vOnlyGroup, $reviewGroups, true),
+            '_Review should be restricted to reviewer/lead/admin(a) groups and exclude v-only viewers, got ' . json_encode($reviewGroups)
         );
         test_assert(
             in_array($leadGroup, $quarantineGroups, true)
                 && in_array($adminGroup, $quarantineGroups, true)
                 && !in_array($reviewerGroup, $quarantineGroups, true)
-                && !in_array($viewerGroup, $quarantineGroups, true),
-            '_Quarantine should be restricted to lead/admin groups, got ' . json_encode($quarantineGroups)
+                && !in_array($viewerGroup, $quarantineGroups, true)
+                && !in_array($vOnlyGroup, $quarantineGroups, true),
+            '_Quarantine should be restricted to lead/admin(a) groups and exclude v-only viewers, got ' . json_encode($quarantineGroups)
         );
         test_assert(
-            !in_array($viewerGroup, $reviewGroups, true) && !in_array($viewerGroup, $quarantineGroups, true),
-            'general viewers must not inherit access to hidden review/quarantine collections'
+            !in_array($viewerGroup, $reviewGroups, true)
+                && !in_array($viewerGroup, $quarantineGroups, true)
+                && !in_array($vOnlyGroup, $reviewGroups, true)
+                && !in_array($vOnlyGroup, $quarantineGroups, true),
+            'general and v-only viewers must not inherit access to hidden review/quarantine collections'
         );
 
         // Action labels mapped to nodes in the configured field.

@@ -23,6 +23,7 @@ require_once __DIR__ . '/Events.php';
 class Uploader
 {
     public const MAX_FILE_BYTES = 2147483648; // 2 GiB hard ceiling (also PHP upload limits apply)
+    public const UPLOAD_LOCK_TIMEOUT_SECONDS = 30;
 
     public const ALLOWED_EXTENSIONS = array(
         'jpg', 'jpeg', 'heic', 'heif',
@@ -115,173 +116,269 @@ class Uploader
             );
         }
 
-        // Idempotent retry: same batch/filename/size returns the existing item
-        // without creating another resource or analysis job.
-        $existingRows = ps_query(
-            'SELECT * FROM hmcc_item
-              WHERE batch_id = ? AND original_filename = ? AND file_size = ?
-              ORDER BY id ASC LIMIT 1',
-            array('i', $batchId, 's', $safeName, 'i', $fileSize)
-        );
-        if (count($existingRows) > 0) {
-            $existing = self::normalizeItem($existingRows[0]);
-            $existing['deduplicated'] = true;
-            return $existing;
+        // Serialize concurrent attempts for the same idempotency key across
+        // requests/workers. The DB UNIQUE key on
+        // (batch_id, original_filename, file_size) is the final backstop.
+        $lockName = self::uploadLockName($batchId, $safeName, $fileSize);
+        if (!self::acquireUploadLock($lockName)) {
+            Api::error('upload_in_progress', 'Another upload of this file is already in progress for this batch', 409);
         }
-
-        $reviewCollectionId = self::resolveReviewCollectionId();
-        $sha256 = hash_file('sha256', $tmpPath);
-        if (!is_string($sha256) || $sha256 === '') {
-            Api::error('upload_failed', 'Could not compute the file checksum', 500);
-        }
-
-        $stagedPath = '';
-        $resourceId = 0;
-        $itemId = 0;
-        $eventId = (int) $batch['event_id'];
-        $savedUseErrorException = $GLOBALS['use_error_exception'] ?? false;
 
         try {
-            $GLOBALS['use_error_exception'] = true;
-            $resourceType = self::resourceTypeForExtension($extension);
-            $resourceId = (int) create_resource(
-                $resourceType,
-                0,
-                $uploaderId,
-                'HMCC review upload',
-                $extension,
-                false
+            // Idempotent retry: same batch/filename/size returns the existing item
+            // without creating another resource or analysis job.
+            $existingRows = ps_query(
+                'SELECT * FROM hmcc_item
+                  WHERE batch_id = ? AND original_filename = ? AND file_size = ?
+                  ORDER BY id ASC LIMIT 1',
+                array('i', $batchId, 's', $safeName, 'i', $fileSize)
             );
-            if ($resourceId <= 0) {
-                throw new \RuntimeException('create_resource failed');
+            if (count($existingRows) > 0) {
+                $existing = self::normalizeItem($existingRows[0]);
+                $existing['deduplicated'] = true;
+                return $existing;
             }
 
-            $GLOBALS['use_error_exception'] = true;
-            $added = add_resource_to_collection($resourceId, $reviewCollectionId, false, '', $resourceType);
-            if ($added !== true) {
-                throw new \RuntimeException('add_resource_to_collection failed');
+            $reviewCollectionId = self::resolveReviewCollectionId();
+            $sha256 = hash_file('sha256', $tmpPath);
+            if (!is_string($sha256) || $sha256 === '') {
+                Api::error('upload_failed', 'Could not compute the file checksum', 500);
             }
 
-            $GLOBALS['use_error_exception'] = true;
-            self::applyStagingAcl($resourceId, $uploaderId);
+            $stagedPath = '';
+            $resourceId = 0;
+            $itemId = 0;
+            $eventId = (int) $batch['event_id'];
+            $savedUseErrorException = $GLOBALS['use_error_exception'] ?? false;
+            $duplicateFallback = null;
 
-            // Stage a copy inside the resource's filestore directory (writable
-            // by the web process and allowed by upload_file's path check).
-            $GLOBALS['use_error_exception'] = true;
-            $stagedPath = self::stageTempCopy($tmpPath, $extension, $resourceId);
-
-            if (!function_exists('upload_file')) {
-                require_once dirname(__DIR__, 4) . '/include/image_processing.php';
-            }
-            $GLOBALS['use_error_exception'] = true;
-            self::$internalUpload = true;
             try {
-                $uploaded = upload_file($resourceId, false, false, false, $stagedPath);
-            } finally {
-                self::$internalUpload = false;
-            }
-            if ($uploaded !== true) {
-                throw new \RuntimeException('upload_file failed');
-            }
-
-            $GLOBALS['use_error_exception'] = true;
-            $filenameField = Library::configInt('hmcc_filename_field', 0);
-            if ($filenameField > 0 && is_array(get_resource_type_field($filenameField))) {
-                $errors = array();
-                $saved = update_field($resourceId, $filenameField, $safeName, $errors, false);
-                if (!$saved) {
-                    throw new \RuntimeException('Could not store original filename in field ' . $filenameField);
+                $GLOBALS['use_error_exception'] = true;
+                $resourceType = self::resourceTypeForExtension($extension);
+                $resourceId = (int) create_resource(
+                    $resourceType,
+                    0,
+                    $uploaderId,
+                    'HMCC review upload',
+                    $extension,
+                    false
+                );
+                if ($resourceId <= 0) {
+                    throw new \RuntimeException('create_resource failed');
                 }
-            }
 
-            $GLOBALS['use_error_exception'] = true;
-            ps_query(
-                'INSERT INTO hmcc_item
-                    (resource_id, event_id, batch_id, original_filename, file_sha256, file_size, mime,
-                     analysis_state, review_state, deferred, uploaded_by, created_at, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())',
-                array(
-                    'i', $resourceId,
-                    'i', $eventId,
-                    'i', $batchId,
-                    's', $safeName,
-                    's', $sha256,
-                    'i', $fileSize,
-                    's', mb_substr($mime, 0, 100, 'UTF-8'),
-                    's', 'pending',
-                    's', 'pending',
-                    'i', 0,
-                    'i', $uploaderId,
-                )
-            );
-            $itemId = (int) sql_insert_id();
-            if ($itemId <= 0) {
-                throw new \RuntimeException('Could not create hmcc_item');
-            }
+                $GLOBALS['use_error_exception'] = true;
+                $added = add_resource_to_collection($resourceId, $reviewCollectionId, false, '', $resourceType);
+                if ($added !== true) {
+                    throw new \RuntimeException('add_resource_to_collection failed');
+                }
 
-            $payload = array(
-                'item_id' => $itemId,
-                'resource_id' => $resourceId,
-                'event_id' => $eventId,
-                'batch_id' => $batchId,
-            );
-            ps_query(
-                'INSERT INTO hmcc_job
-                    (type, payload_json, dedupe_key, status, priority, attempts, max_attempts,
-                     available_at, created_at, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, NOW(), NOW(), NOW())',
-                array(
-                    's', 'analyze_item',
-                    's', json_encode($payload, JSON_UNESCAPED_SLASHES),
-                    's', 'analyze_item:' . $resourceId,
-                    's', 'queued',
-                    'i', 50,
-                    'i', 0,
-                    'i', 3,
-                )
-            );
+                $GLOBALS['use_error_exception'] = true;
+                self::applyStagingAcl($resourceId, $uploaderId);
 
-            Events::audit($uploaderId, 'item.upload', 'item', $itemId, $eventId, array(
-                'resource_id' => $resourceId,
-                'batch_id' => $batchId,
-                'original_filename' => $safeName,
-                'file_size' => $fileSize,
-                'mime' => $mime,
-                'file_sha256' => $sha256,
-            ));
+                // Stage a copy inside the resource's filestore directory (writable
+                // by the web process and allowed by upload_file's path check).
+                $GLOBALS['use_error_exception'] = true;
+                $stagedPath = self::stageTempCopy($tmpPath, $extension, $resourceId);
 
-            $GLOBALS['get_resource_data_cache'] = array();
-            $GLOBALS['resource_access_cache'] = array();
-            clear_query_cache('schema');
+                if (!function_exists('upload_file')) {
+                    require_once dirname(__DIR__, 4) . '/include/image_processing.php';
+                }
+                $GLOBALS['use_error_exception'] = true;
+                self::$internalUpload = true;
+                try {
+                    $uploaded = upload_file($resourceId, false, false, false, $stagedPath);
+                } finally {
+                    self::$internalUpload = false;
+                }
+                if ($uploaded !== true) {
+                    throw new \RuntimeException('upload_file failed');
+                }
 
-            $rows = ps_query('SELECT * FROM hmcc_item WHERE id = ?', array('i', $itemId));
-            if (count($rows) === 0) {
-                throw new \RuntimeException('Could not load created hmcc_item');
+                $GLOBALS['use_error_exception'] = true;
+                $filenameField = Library::configInt('hmcc_filename_field', 0);
+                if ($filenameField > 0 && is_array(get_resource_type_field($filenameField))) {
+                    $errors = array();
+                    $saved = update_field($resourceId, $filenameField, $safeName, $errors, false);
+                    if (!$saved) {
+                        throw new \RuntimeException('Could not store original filename in field ' . $filenameField);
+                    }
+                }
+
+                $GLOBALS['use_error_exception'] = true;
+                try {
+                    ps_query(
+                        'INSERT INTO hmcc_item
+                            (resource_id, event_id, batch_id, original_filename, file_sha256, file_size, mime,
+                             analysis_state, review_state, deferred, uploaded_by, created_at, updated_at)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())',
+                        array(
+                            'i', $resourceId,
+                            'i', $eventId,
+                            'i', $batchId,
+                            's', $safeName,
+                            's', $sha256,
+                            'i', $fileSize,
+                            's', mb_substr($mime, 0, 100, 'UTF-8'),
+                            's', 'pending',
+                            's', 'pending',
+                            'i', 0,
+                            'i', $uploaderId,
+                        )
+                    );
+                } catch (\Throwable $insertError) {
+                    if (self::isDuplicateKeyError($insertError)) {
+                        $existingRows = ps_query(
+                            'SELECT * FROM hmcc_item
+                              WHERE batch_id = ? AND original_filename = ? AND file_size = ?
+                              ORDER BY id ASC LIMIT 1',
+                            array('i', $batchId, 's', $safeName, 'i', $fileSize)
+                        );
+                        if (count($existingRows) > 0) {
+                            $duplicateFallback = self::normalizeItem($existingRows[0]);
+                            $duplicateFallback['deduplicated'] = true;
+                        }
+                    }
+                    throw $insertError;
+                }
+                $itemId = (int) sql_insert_id();
+                if ($itemId <= 0) {
+                    throw new \RuntimeException('Could not create hmcc_item');
+                }
+
+                $payload = array(
+                    'item_id' => $itemId,
+                    'resource_id' => $resourceId,
+                    'event_id' => $eventId,
+                    'batch_id' => $batchId,
+                );
+                ps_query(
+                    'INSERT INTO hmcc_job
+                        (type, payload_json, dedupe_key, status, priority, attempts, max_attempts,
+                         available_at, created_at, updated_at)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, NOW(), NOW(), NOW())',
+                    array(
+                        's', 'analyze_item',
+                        's', json_encode($payload, JSON_UNESCAPED_SLASHES),
+                        's', 'analyze_item:' . $resourceId,
+                        's', 'queued',
+                        'i', 50,
+                        'i', 0,
+                        'i', 3,
+                    )
+                );
+
+                Events::audit($uploaderId, 'item.upload', 'item', $itemId, $eventId, array(
+                    'resource_id' => $resourceId,
+                    'batch_id' => $batchId,
+                    'original_filename' => $safeName,
+                    'file_size' => $fileSize,
+                    'mime' => $mime,
+                    'file_sha256' => $sha256,
+                ));
+
+                $GLOBALS['get_resource_data_cache'] = array();
+                $GLOBALS['resource_access_cache'] = array();
+                clear_query_cache('schema');
+
+                $rows = ps_query('SELECT * FROM hmcc_item WHERE id = ?', array('i', $itemId));
+                if (count($rows) === 0) {
+                    throw new \RuntimeException('Could not load created hmcc_item');
+                }
+                $item = self::normalizeItem($rows[0]);
+                $item['deduplicated'] = false;
+                $GLOBALS['use_error_exception'] = $savedUseErrorException;
+                return $item;
+            } catch (\Throwable $e) {
+                $GLOBALS['use_error_exception'] = true;
+
+                // Remove only this request's staged temp copy (never original or
+                // library files); core delete_resource() handles resource files.
+                $stagedCleanupFailed = false;
+                if ($stagedPath !== '' && is_file($stagedPath)) {
+                    @unlink($stagedPath);
+                    if (is_file($stagedPath)) {
+                        $stagedCleanupFailed = true;
+                    }
+                }
+
+                // Plugin-owned tables (hmcc_*) are cleaned directly; ResourceSpace
+                // core tables/files are only removed through core delete_resource().
+                if ($itemId > 0) {
+                    ps_query('DELETE FROM hmcc_audit WHERE object_type = ? AND object_id = ?', array('s', 'item', 'i', $itemId));
+                    ps_query('DELETE FROM hmcc_item WHERE id = ?', array('i', $itemId));
+                }
+                if ($resourceId > 0) {
+                    ps_query('DELETE FROM hmcc_job WHERE dedupe_key = ?', array('s', 'analyze_item:' . $resourceId));
+                    ps_query('DELETE FROM hmcc_item WHERE resource_id = ?', array('i', $resourceId));
+                }
+
+                $coreCleanupOk = true;
+                if ($resourceId > 0) {
+                    $coreCleanupOk = self::cleanupFailedResource($resourceId);
+                }
+                $GLOBALS['use_error_exception'] = true;
+
+                if (!$coreCleanupOk || $stagedCleanupFailed) {
+                    $GLOBALS['use_error_exception'] = $savedUseErrorException;
+                    Api::error(
+                        'upload_cleanup_failed',
+                        'The upload failed and temporary files could not be fully cleaned up automatically'
+                            . ($resourceId > 0 ? ' (staging resource ' . $resourceId . ')' : '')
+                            . '. Contact an administrator.',
+                        500
+                    );
+                }
+                if ($duplicateFallback !== null) {
+                    $GLOBALS['use_error_exception'] = $savedUseErrorException;
+                    return $duplicateFallback;
+                }
+                if ($e instanceof ApiException) {
+                    $GLOBALS['use_error_exception'] = $savedUseErrorException;
+                    throw $e;
+                }
+                $GLOBALS['use_error_exception'] = $savedUseErrorException;
+                Api::error('upload_failed', 'The file could not be uploaded', 500);
             }
-            $item = self::normalizeItem($rows[0]);
-            $item['deduplicated'] = false;
-            $GLOBALS['use_error_exception'] = $savedUseErrorException;
-            return $item;
-        } catch (\Throwable $e) {
-            // Ensure no orphan hmcc rows, staging resource or temp copy remains.
-            if ($stagedPath !== '' && is_file($stagedPath)) {
-                @unlink($stagedPath); // internal staging temp copy only
-            }
-            if ($itemId > 0) {
-                ps_query('DELETE FROM hmcc_audit WHERE object_type = ? AND object_id = ?', array('s', 'item', 'i', $itemId));
-                ps_query('DELETE FROM hmcc_item WHERE id = ?', array('i', $itemId));
-            }
-            if ($resourceId > 0) {
-                ps_query('DELETE FROM hmcc_job WHERE dedupe_key = ?', array('s', 'analyze_item:' . $resourceId));
-                ps_query('DELETE FROM hmcc_item WHERE resource_id = ?', array('i', $resourceId));
-                self::cleanupFailedResource($resourceId);
-            }
-            $GLOBALS['use_error_exception'] = true;
-            if ($e instanceof ApiException) {
-                throw $e;
-            }
-            Api::error('upload_failed', 'The file could not be uploaded', 500);
+        } finally {
+            self::releaseUploadLock($lockName);
         }
+    }
+
+    private static function uploadLockName(int $batchId, string $safeName, int $fileSize): string
+    {
+        return 'hmcc_upload_' . sha1($batchId . '|' . $safeName . '|' . $fileSize);
+    }
+
+    private static function acquireUploadLock(string $lockName): bool
+    {
+        $rows = ps_query(
+            'SELECT GET_LOCK(?, ?) AS value',
+            array('s', $lockName, 'i', self::UPLOAD_LOCK_TIMEOUT_SECONDS),
+            '',
+            -1,
+            true,
+            0
+        );
+        $value = $rows[0]['value'] ?? null;
+        return $value !== null && (int) $value === 1;
+    }
+
+    private static function releaseUploadLock(string $lockName): void
+    {
+        try {
+            ps_query('SELECT RELEASE_LOCK(?) AS value', array('s', $lockName), '', -1, true, 0);
+        } catch (\Throwable $ignore) {
+            // The lock is also released automatically when the DB connection closes.
+        }
+    }
+
+    private static function isDuplicateKeyError(\Throwable $e): bool
+    {
+        $message = $e->getMessage();
+        return (int) $e->getCode() === 1062
+            || stripos($message, 'Duplicate entry') !== false
+            || stripos($message, '1062') !== false;
     }
 
     /**
@@ -424,28 +521,37 @@ class Uploader
         $GLOBALS['resource_access_cache'] = array();
     }
 
-    private static function cleanupFailedResource(int $resourceId): void
+    private static function cleanupFailedResource(int $resourceId): bool
     {
         $savedDeletionState = $GLOBALS['resource_deletion_state'] ?? null;
         $GLOBALS['resource_deletion_state'] = null;
+        $GLOBALS['use_error_exception'] = true;
         self::$internalDelete = true;
+        $deleted = false;
+        $error = '';
         try {
-            delete_resource($resourceId);
-        } catch (\Throwable $ignore) {
-            // Best-effort cleanup; fall through to DB row removal below.
+            $deleted = delete_resource($resourceId);
+        } catch (\Throwable $e) {
+            $error = $e->getMessage();
         } finally {
             self::$internalDelete = false;
             $GLOBALS['resource_deletion_state'] = $savedDeletionState;
         }
-        ps_query('DELETE FROM resource_custom_access WHERE resource = ?', array('i', $resourceId));
-        ps_query('DELETE FROM resource_node WHERE resource = ?', array('i', $resourceId));
-        ps_query('DELETE FROM resource_data WHERE resource = ?', array('i', $resourceId));
-        ps_query('DELETE FROM resource_keyword WHERE resource = ?', array('i', $resourceId));
-        ps_query('DELETE FROM collection_resource WHERE resource = ?', array('i', $resourceId));
-        ps_query('DELETE FROM resource_log WHERE resource = ?', array('i', $resourceId));
-        ps_query('DELETE FROM resource WHERE ref = ?', array('i', $resourceId));
+
+        unset($GLOBALS['get_resource_data_cache'][$resourceId]);
+        unset($GLOBALS['resource_access_cache'][$resourceId]);
+        $stillExists = is_array(get_resource_data($resourceId));
         $GLOBALS['get_resource_data_cache'] = array();
         $GLOBALS['resource_access_cache'] = array();
+
+        if ($deleted !== true || $stillExists) {
+            $reason = $error !== ''
+                ? $error
+                : ($deleted === false ? 'delete_resource() returned false' : 'resource row still exists');
+            error_log('HMCC upload cleanup failed for staging resource ' . $resourceId . ': ' . $reason);
+            return false;
+        }
+        return true;
     }
 
     private static function detectMime(string $path, string $extension): string

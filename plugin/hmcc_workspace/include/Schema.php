@@ -24,6 +24,7 @@ function hmcc_unique_constraints(): array
         ),
         'hmcc_item' => array(
             'uq_resource_id' => array('resource_id'),
+            'uq_batch_filename_size' => array('batch_id', 'original_filename', 'file_size'),
             'uq_event_sequence' => array('event_id', 'final_sequence'),
         ),
         'hmcc_action_suggestion' => array(

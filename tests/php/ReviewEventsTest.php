@@ -35,13 +35,15 @@ function test_reviewevents()
         $leadGroup = hmcc_review_test_create_group('HMCC E Lead ' . $token, 'hmcc_manage_events,hmcc_review');
         $reviewerGroup = hmcc_review_test_create_group('HMCC E Reviewer ' . $token, 'hmcc_review');
         $viewerGroup = hmcc_review_test_create_group('HMCC E Viewer ' . $token, 's');
-        $fixtures['groups'] = array($leadGroup, $reviewerGroup, $viewerGroup);
+        $vOnlyGroup = hmcc_review_test_create_group('HMCC E VOnly ' . $token, 's,v');
+        $fixtures['groups'] = array($leadGroup, $reviewerGroup, $viewerGroup, $vOnlyGroup);
 
         $leadUser = hmcc_review_test_create_user('hmcc_ev_lead_' . strtolower($token), $leadGroup, 'HMCC Event Lead');
         $reviewerUser = hmcc_review_test_create_user('hmcc_ev_rev_' . strtolower($token), $reviewerGroup, 'HMCC Event Reviewer');
         $reviewer2User = hmcc_review_test_create_user('hmcc_ev_rev2_' . strtolower($token), $reviewerGroup, 'HMCC Event Reviewer 2');
         $viewerUser = hmcc_review_test_create_user('hmcc_ev_view_' . strtolower($token), $viewerGroup, 'HMCC Event Viewer');
-        $fixtures['users'] = array($leadUser, $reviewerUser, $reviewer2User, $viewerUser);
+        $vOnlyUser = hmcc_review_test_create_user('hmcc_ev_vonly_' . strtolower($token), $vOnlyGroup, 'HMCC Event VOnly');
+        $fixtures['users'] = array($leadUser, $reviewerUser, $reviewer2User, $viewerUser, $vOnlyUser);
 
         // Configure a library workspace ID to prove Events::create stores it.
         hmcc_review_test_set_config(array('hmcc_library_workspace_id' => 4242));
@@ -66,6 +68,16 @@ function test_reviewevents()
                 \Hmcc\Review\Events::list();
             },
             'viewer event list',
+            403,
+            'forbidden'
+        );
+        // A 'v' (view all resources) group is not an implicit admin/reviewer.
+        setup_user(get_user($vOnlyUser));
+        hmcc_review_test_expect_error(
+            static function (): void {
+                \Hmcc\Review\Events::list();
+            },
+            'v-only event list',
             403,
             'forbidden'
         );
@@ -271,8 +283,18 @@ function test_reviewevents()
             'forbidden'
         );
 
-        // Lead can create a batch assigned to a reviewer.
+        // Lead cannot assign a v-only viewer as reviewer (not an implicit admin).
         setup_user(get_user($leadUser));
+        hmcc_review_test_expect_error(
+            static function () use ($eventId, $leadUser, $vOnlyUser): void {
+                \Hmcc\Review\Events::createBatch($eventId, 'Camera VOnly', $leadUser, 0, $vOnlyUser);
+            },
+            'assign v-only viewer as reviewer',
+            400,
+            'invalid_reviewer'
+        );
+
+        // Lead can create a batch assigned to a reviewer.
         $assignedBatch = \Hmcc\Review\Events::createBatch($eventId, 'Camera B', $leadUser, -90, $reviewerUser);
         $assignedBatchId = (int) ($assignedBatch['id'] ?? 0);
         test_assert($assignedBatchId > 0, 'lead should create assigned batch');

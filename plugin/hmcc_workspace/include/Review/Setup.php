@@ -242,13 +242,16 @@ class Setup
     }
 
     /**
-     * System/admin groups implicitly hold all plugin capabilities.
+     * System/admin groups implicitly hold all plugin capabilities. Auth::can()
+     * defines the admin exemption strictly via checkperm('a'); groups that
+     * only have 'v' (view all resources) are viewers of the library, not FILM
+     * reviewers/leads, and must not receive hidden collection/resource access.
      *
      * @return list<int>
      */
     public static function adminGroupIds(): array
     {
-        return self::groupsWithAnyPermission(array('a', 'v'));
+        return self::groupsWithAnyPermission(array('a'));
     }
 
     /**

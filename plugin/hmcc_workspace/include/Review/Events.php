@@ -493,7 +493,9 @@ class Events
             return false;
         }
         $tokens = array_map('trim', explode(',', (string) ($rows[0]['permissions'] ?? '')));
-        foreach (array('hmcc_review', 'hmcc_manage_events', 'a', 'v') as $perm) {
+        // Auth::can() grants the implicit admin exemption only with 'a';
+        // 'v' (view all resources) is not a FILM review capability.
+        foreach (array('hmcc_review', 'hmcc_manage_events', 'a') as $perm) {
             if (in_array($perm, $tokens, true)) {
                 return true;
             }

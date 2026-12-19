@@ -76,7 +76,8 @@ function test_reviewupload()
         $reviewerGroup = hmcc_review_test_create_group('HMCC U Reviewer ' . $token, 'hmcc_review');
         $reviewer2Group = hmcc_review_test_create_group('HMCC U Reviewer2 ' . $token, 'hmcc_review');
         $viewerGroup = hmcc_review_test_create_group('HMCC U Viewer ' . $token, 's');
-        $fixtures['groups'] = array($leadGroup, $reviewerGroup, $reviewer2Group, $viewerGroup);
+        $vOnlyGroup = hmcc_review_test_create_group('HMCC U VOnly ' . $token, 's,v');
+        $fixtures['groups'] = array($leadGroup, $reviewerGroup, $reviewer2Group, $viewerGroup, $vOnlyGroup);
 
         $leadUser = hmcc_review_test_create_user('hmcc_up_lead_' . strtolower($token), $leadGroup, 'HMCC Upload Lead');
         $reviewerUser = hmcc_review_test_create_user('hmcc_up_rev_' . strtolower($token), $reviewerGroup, 'HMCC Upload Reviewer');
@@ -304,8 +305,9 @@ function test_reviewupload()
         test_assert(
             in_array($reviewerGroup, $customGroups, true)
                 && in_array($leadGroup, $customGroups, true)
-                && !in_array($viewerGroup, $customGroups, true),
-            'staging resource custom access should include FILM roles and exclude viewers, got ' . json_encode($customGroups)
+                && !in_array($viewerGroup, $customGroups, true)
+                && !in_array($vOnlyGroup, $customGroups, true),
+            'staging resource custom access should include FILM roles and exclude viewer/v-only groups, got ' . json_encode($customGroups)
         );
 
         // Original temp file was copied, not moved/deleted.
@@ -417,6 +419,306 @@ function test_reviewupload()
         );
 
         // ------------------------------------------------------------------
+        // 6b. DB unique key + true concurrent duplicate upload.
+        // ------------------------------------------------------------------
+        $uniqueRow = ps_query(
+            "SELECT NON_UNIQUE FROM information_schema.statistics
+              WHERE table_schema = DATABASE() AND table_name = 'hmcc_item'
+                AND index_name = 'uq_batch_filename_size' LIMIT 1",
+            array()
+        );
+        test_assert(
+            count($uniqueRow) === 1 && (int) $uniqueRow[0]['NON_UNIQUE'] === 0,
+            'hmcc_item must enforce unique (batch_id, original_filename, file_size)'
+        );
+
+        $concurrentBatch = \Hmcc\Review\Events::createBatch($eventId, 'Camera Concurrent', $reviewerUser, 0);
+        $concurrentBatchId = (int) ($concurrentBatch['id'] ?? 0);
+        test_assert($concurrentBatchId > 0, 'concurrent test batch should be created');
+
+        $workerScript = sys_get_temp_dir() . '/hmcc_worker_' . strtolower($token) . '.php';
+        $tempFiles[] = $workerScript;
+        $workerCode = <<<'PHP'
+<?php
+$suppress_headers = true;
+require '/var/www/resourcespace/include/boot.php';
+$GLOBALS['use_error_exception'] = true;
+$GLOBALS['clip_vector_on_upload'] = false;
+$GLOBALS['faces_detect_on_upload'] = false;
+$GLOBALS['faces_tag_on_upload'] = false;
+include_plugin_config('hmcc_workspace');
+setup_user(get_user((int) $argv[1]));
+if (!function_exists('HookHmcc_workspaceAllUpload_file_permission_check_override')) {
+    require_once '/var/www/resourcespace/plugins/hmcc_workspace/hooks/all.php';
+}
+require_once '/var/www/resourcespace/plugins/hmcc_workspace/include/Api.php';
+require_once '/var/www/resourcespace/plugins/hmcc_workspace/include/Review/Events.php';
+require_once '/var/www/resourcespace/plugins/hmcc_workspace/include/Review/Uploader.php';
+$startAt = (float) $argv[6];
+while (microtime(true) < $startAt) {
+    usleep(1000);
+}
+try {
+    $item = \Hmcc\Review\Uploader::acceptFile(
+        (int) $argv[2],
+        (int) $argv[1],
+        $argv[3],
+        $argv[4],
+        (int) $argv[5]
+    );
+    echo json_encode(array('ok' => true, 'data' => $item));
+} catch (\Throwable $e) {
+    echo json_encode(array(
+        'ok' => false,
+        'code' => $e instanceof \Hmcc\ApiException ? $e->errorCode : get_class($e),
+        'status' => $e instanceof \Hmcc\ApiException ? $e->status : 0,
+        'message' => $e->getMessage(),
+    ));
+}
+PHP;
+        file_put_contents($workerScript, $workerCode);
+        $startAt = microtime(true) + 0.75;
+        $makeWorkerCmd = static function () use ($workerScript, $reviewerUser, $concurrentBatchId, $jpegPath, $jpegSize, $startAt): string {
+            return escapeshellarg(PHP_BINARY)
+                . ' ' . escapeshellarg($workerScript)
+                . ' ' . escapeshellarg((string) $reviewerUser)
+                . ' ' . escapeshellarg((string) $concurrentBatchId)
+                . ' ' . escapeshellarg($jpegPath)
+                . ' ' . escapeshellarg('Camera Concurrent 001.jpg')
+                . ' ' . escapeshellarg((string) $jpegSize)
+                . ' ' . escapeshellarg(sprintf('%.6f', $startAt));
+        };
+        $startProc = static function (string $cmd): array {
+            $descriptors = array(
+                0 => array('pipe', 'r'),
+                1 => array('pipe', 'w'),
+                2 => array('pipe', 'w'),
+            );
+            $proc = proc_open($cmd, $descriptors, $pipes);
+            if (!is_resource($proc)) {
+                return array('proc' => null, 'pipes' => array(), 'error' => 'proc_open failed');
+            }
+            fclose($pipes[0]);
+            return array('proc' => $proc, 'pipes' => $pipes, 'error' => '');
+        };
+        $p1 = $startProc($makeWorkerCmd());
+        $p2 = $startProc($makeWorkerCmd());
+        $finishProc = static function (array $started): array {
+            if (!is_resource($started['proc'] ?? null)) {
+                return array('exit' => -1, 'out' => '', 'err' => (string) ($started['error'] ?? 'proc_open failed'));
+            }
+            $out = stream_get_contents($started['pipes'][1]);
+            $err = stream_get_contents($started['pipes'][2]);
+            fclose($started['pipes'][1]);
+            fclose($started['pipes'][2]);
+            $exit = proc_close($started['proc']);
+            return array('exit' => $exit, 'out' => (string) $out, 'err' => (string) $err);
+        };
+        $r1 = $finishProc($p1);
+        $r2 = $finishProc($p2);
+        $decodeWorker = static function (array $result, string $label): array {
+            $out = trim($result['out']);
+            if (preg_match('/\{.*\}\s*$/s', $out, $m)) {
+                $decoded = json_decode($m[0], true);
+                if (is_array($decoded)) {
+                    return $decoded;
+                }
+            }
+            test_assert(false, $label . ': worker produced no JSON (exit ' . $result['exit'] . '): ' . $out . ' ERR: ' . $result['err']);
+            return array('ok' => false);
+        };
+        $w1 = $decodeWorker($r1, 'concurrent worker 1');
+        $w2 = $decodeWorker($r2, 'concurrent worker 2');
+        $workerResults = array($w1, $w2);
+        foreach ($workerResults as $wr) {
+            if (($wr['ok'] ?? false) === true) {
+                $fixtures['resources'][] = (int) ($wr['data']['resource_id'] ?? 0);
+            }
+        }
+        test_assert(
+            ($w1['ok'] ?? false) === true && ($w2['ok'] ?? false) === true,
+            'both concurrent duplicate uploads should succeed, got ' . json_encode($workerResults)
+        );
+        if (($w1['ok'] ?? false) === true && ($w2['ok'] ?? false) === true) {
+            $cItem1 = (int) ($w1['data']['id'] ?? 0);
+            $cItem2 = (int) ($w2['data']['id'] ?? 0);
+            $cRes1 = (int) ($w1['data']['resource_id'] ?? 0);
+            $cRes2 = (int) ($w2['data']['resource_id'] ?? 0);
+            test_assert(
+                $cItem1 > 0 && $cItem1 === $cItem2 && $cRes1 > 0 && $cRes1 === $cRes2,
+                'concurrent uploads must return the same hmcc_item/resource, got ' . json_encode($workerResults)
+            );
+            test_assert(
+                (($w1['data']['deduplicated'] ?? null) === false && ($w2['data']['deduplicated'] ?? null) === true)
+                    || (($w1['data']['deduplicated'] ?? null) === true && ($w2['data']['deduplicated'] ?? null) === false),
+                'exactly one concurrent upload should report deduplicated=true, got ' . json_encode($workerResults)
+            );
+            $concItems = ps_query(
+                'SELECT id, resource_id FROM hmcc_item WHERE batch_id = ? AND original_filename = ? AND file_size = ?',
+                array('i', $concurrentBatchId, 's', 'Camera Concurrent 001.jpg', 'i', $jpegSize)
+            );
+            $concJobs = ps_query(
+                "SELECT id FROM hmcc_job WHERE type = 'analyze_item' AND dedupe_key = ?",
+                array('s', 'analyze_item:' . $cRes1)
+            );
+            $concAudits = ps_query(
+                "SELECT id FROM hmcc_audit WHERE object_type = 'item' AND object_id = ? AND action = 'item.upload'",
+                array('i', $cItem1)
+            );
+            $concResCount = (int) ps_value('SELECT COUNT(*) AS `value` FROM resource WHERE ref = ?', array('i', $cRes1), 0);
+            test_assert(
+                count($concItems) === 1
+                    && count($concJobs) === 1
+                    && count($concAudits) === 1
+                    && $concResCount === 1,
+                'concurrent race must create exactly one resource/item/job/audit, got items='
+                    . count($concItems) . ' jobs=' . count($concJobs) . ' audits=' . count($concAudits) . ' resources=' . $concResCount
+            );
+            $lockName = 'hmcc_upload_' . sha1($concurrentBatchId . '|Camera Concurrent 001.jpg|' . $jpegSize);
+            $freeLock = ps_query('SELECT IS_FREE_LOCK(?) AS value', array('s', $lockName), '', -1, true, 0);
+            test_assert(
+                isset($freeLock[0]['value']) && (int) $freeLock[0]['value'] === 1,
+                'advisory upload lock should be released after both workers finish'
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // 6c. Failure after resource creation cleans up via core delete_resource.
+        // ------------------------------------------------------------------
+        setup_user(get_user($reviewerUser));
+        $failureBatch = \Hmcc\Review\Events::createBatch($eventId, 'Camera Failure', $reviewerUser, 0);
+        $failureBatchId = (int) ($failureBatch['id'] ?? 0);
+        test_assert($failureBatchId > 0, 'failure test batch should be created');
+
+        $statusRows = ps_query("SHOW TABLE STATUS LIKE 'resource'", array());
+        $nextResourceId = (int) ($statusRows[0]['Auto_increment'] ?? 0);
+        test_assert($nextResourceId > 0, 'could determine next resource id');
+
+        $beforeFailure = array(
+            'resource' => (int) ps_value('SELECT COUNT(*) AS `value` FROM resource', array(), 0),
+            'item' => (int) ps_value('SELECT COUNT(*) AS `value` FROM hmcc_item', array(), 0),
+            'job' => (int) ps_value('SELECT COUNT(*) AS `value` FROM hmcc_job', array(), 0),
+            'audit' => (int) ps_value('SELECT COUNT(*) AS `value` FROM hmcc_audit', array(), 0),
+        );
+        $GLOBALS['use_error_exception'] = true;
+        ps_query('DROP TRIGGER IF EXISTS hmcc_test_fail_job_insert', array());
+        try {
+            ps_query(
+                "CREATE TRIGGER hmcc_test_fail_job_insert BEFORE INSERT ON hmcc_job
+                 FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'forced analyze_item failure'",
+                array()
+            );
+            hmcc_review_test_expect_error(
+                static function () use ($failureBatchId, $reviewerUser, $jpegPath, $jpegSize): void {
+                    \Hmcc\Review\Uploader::acceptFile(
+                        $failureBatchId,
+                        $reviewerUser,
+                        $jpegPath,
+                        'Camera Failure 001.jpg',
+                        $jpegSize
+                    );
+                },
+                'forced job insert failure',
+                500,
+                'upload_failed'
+            );
+        } finally {
+            ps_query('DROP TRIGGER IF EXISTS hmcc_test_fail_job_insert', array());
+        }
+        $fixtures['resources'][] = $nextResourceId;
+        $GLOBALS['get_resource_data_cache'] = array();
+        $GLOBALS['resource_access_cache'] = array();
+        test_assert(
+            get_resource_data($nextResourceId, true) === false,
+            'failed upload must not leave resource row ' . $nextResourceId
+        );
+        $failedPath = get_resource_path($nextResourceId, true, '', false, 'jpg');
+        $failedPreviewPath = get_resource_path($nextResourceId, true, 'thm', false, 'jpg');
+        test_assert(
+            !is_file($failedPath)
+                && !is_file($failedPreviewPath)
+                && !is_dir(dirname($failedPath)),
+            'failed upload must remove filestore files/previews and resource directory for ' . $nextResourceId
+        );
+        test_assert(
+            (int) ps_value('SELECT COUNT(*) AS `value` FROM resource_custom_access WHERE resource = ?', array('i', $nextResourceId), 0) === 0
+                && (int) ps_value('SELECT COUNT(*) AS `value` FROM collection_resource WHERE resource = ?', array('i', $nextResourceId), 0) === 0
+                && (int) ps_value('SELECT COUNT(*) AS `value` FROM resource_node WHERE resource = ?', array('i', $nextResourceId), 0) === 0
+                && (int) ps_value('SELECT COUNT(*) AS `value` FROM resource_data WHERE resource = ?', array('i', $nextResourceId), 0) === 0
+                && (int) ps_value('SELECT COUNT(*) AS `value` FROM resource_keyword WHERE resource = ?', array('i', $nextResourceId), 0) === 0
+                && (int) ps_value('SELECT COUNT(*) AS `value` FROM resource_clip_vector WHERE resource = ?', array('i', $nextResourceId), 0) === 0
+                && (int) ps_value('SELECT COUNT(*) AS `value` FROM resource_face WHERE resource = ?', array('i', $nextResourceId), 0) === 0,
+            'failed upload cleanup must leave no related core rows for resource ' . $nextResourceId
+        );
+        test_assert(
+            (int) ps_value('SELECT COUNT(*) AS `value` FROM hmcc_item WHERE batch_id = ? AND original_filename = ?', array('i', $failureBatchId, 's', 'Camera Failure 001.jpg'), 0) === 0
+                && (int) ps_value("SELECT COUNT(*) AS `value` FROM hmcc_job WHERE dedupe_key = ?", array('s', 'analyze_item:' . $nextResourceId), 0) === 0
+                && (int) ps_value('SELECT COUNT(*) AS `value` FROM resource', array(), 0) === $beforeFailure['resource']
+                && (int) ps_value('SELECT COUNT(*) AS `value` FROM hmcc_item', array(), 0) === $beforeFailure['item']
+                && (int) ps_value('SELECT COUNT(*) AS `value` FROM hmcc_job', array(), 0) === $beforeFailure['job']
+                && (int) ps_value('SELECT COUNT(*) AS `value` FROM hmcc_audit', array(), 0) === $beforeFailure['audit'],
+            'forced failure must clean hmcc rows/counts; before=' . json_encode($beforeFailure)
+        );
+
+        // Forced core delete failure must report a clear cleanup error (no raw fallback).
+        $statusRows = ps_query("SHOW TABLE STATUS LIKE 'resource'", array());
+        $cleanupFailResourceId = (int) ($statusRows[0]['Auto_increment'] ?? 0);
+        $fixtures['resources'][] = $cleanupFailResourceId;
+        $GLOBALS['use_error_exception'] = true;
+        ps_query('DROP TRIGGER IF EXISTS hmcc_test_fail_job_insert', array());
+        ps_query('DROP TRIGGER IF EXISTS hmcc_test_fail_resource_delete', array());
+        $cleanupError = null;
+        try {
+            ps_query(
+                "CREATE TRIGGER hmcc_test_fail_job_insert BEFORE INSERT ON hmcc_job
+                 FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'forced analyze_item failure'",
+                array()
+            );
+            ps_query(
+                "CREATE TRIGGER hmcc_test_fail_resource_delete BEFORE DELETE ON resource
+                 FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'forced delete_resource failure'",
+                array()
+            );
+            $cleanupError = hmcc_review_test_expect_api_error(
+                static function () use ($failureBatchId, $reviewerUser, $jpegPath, $jpegSize): void {
+                    \Hmcc\Review\Uploader::acceptFile(
+                        $failureBatchId,
+                        $reviewerUser,
+                        $jpegPath,
+                        'Camera Failure 002.jpg',
+                        $jpegSize
+                    );
+                },
+                'forced core delete failure'
+            );
+            test_assert(
+                $cleanupError instanceof \Hmcc\ApiException
+                    && $cleanupError->status === 500
+                    && $cleanupError->errorCode === 'upload_cleanup_failed',
+                'core cleanup failure should report upload_cleanup_failed 500, got '
+                    . ($cleanupError ? $cleanupError->errorCode . ' ' . $cleanupError->status . ' ' . $cleanupError->getMessage() : 'none')
+            );
+            test_assert(
+                is_array(get_resource_data($cleanupFailResourceId, true)),
+                'when core delete fails the lagging resource is reported, not silently raw-deleted'
+            );
+            test_assert(
+                (int) ps_value('SELECT COUNT(*) AS `value` FROM hmcc_item WHERE batch_id = ? AND original_filename = ?', array('i', $failureBatchId, 's', 'Camera Failure 002.jpg'), 0) === 0
+                    && (int) ps_value('SELECT COUNT(*) AS `value` FROM hmcc_job WHERE dedupe_key = ?', array('s', 'analyze_item:' . $cleanupFailResourceId), 0) === 0,
+                'hmcc rows should be cleaned even when core cleanup fails'
+            );
+        } finally {
+            ps_query('DROP TRIGGER IF EXISTS hmcc_test_fail_job_insert', array());
+            ps_query('DROP TRIGGER IF EXISTS hmcc_test_fail_resource_delete', array());
+        }
+        if (is_array(get_resource_data($cleanupFailResourceId, true))) {
+            $savedDeletionState = $GLOBALS['resource_deletion_state'] ?? null;
+            $GLOBALS['resource_deletion_state'] = null;
+            delete_resource($cleanupFailResourceId);
+            $GLOBALS['resource_deletion_state'] = $savedDeletionState;
+        }
+
+        // ------------------------------------------------------------------
         // 7. closeBatch freezes upload list and blocks further uploads.
         // ------------------------------------------------------------------
         setup_user(get_user($reviewer2User));
@@ -480,6 +782,13 @@ function test_reviewupload()
             'upload to a closed batch must not create rows'
         );
     } finally {
+        foreach (array('hmcc_test_fail_job_insert', 'hmcc_test_fail_resource_delete') as $triggerName) {
+            try {
+                ps_query('DROP TRIGGER IF EXISTS `' . $triggerName . '`', array());
+            } catch (\Throwable $ignore) {
+                // Best-effort test trigger cleanup.
+            }
+        }
         foreach ($savedUploadHooks as $key => $value) {
             if ($value === null) {
                 unset($GLOBALS[$key]);

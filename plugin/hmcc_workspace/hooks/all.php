@@ -40,3 +40,14 @@ function HookHmcc_workspaceAllCheck_single_delete()
     }
     return \Hmcc\Review\Uploader::isInternalDelete();
 }
+
+/**
+ * Keep ResourceSpace core delete_resource() errors catchable during internal
+ * staging cleanup, even if an earlier core call cleared use_error_exception.
+ */
+function HookHmcc_workspaceAllBeforedeleteresourcefromdb($ref)
+{
+    if (class_exists('Hmcc\\Review\\Uploader', false) && \Hmcc\Review\Uploader::isInternalDelete()) {
+        $GLOBALS['use_error_exception'] = true;
+    }
+}
