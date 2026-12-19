@@ -26,6 +26,7 @@ function hmcc_review_test_baselines(): array
         'hmcc_batch' => 'id',
         'hmcc_item' => 'id',
         'hmcc_job' => 'id',
+        'hmcc_action_suggestion' => 'id',
         'hmcc_audit' => 'id',
         'collection' => 'ref',
         'user' => 'ref',
@@ -348,7 +349,7 @@ function hmcc_review_test_remove_new_nodes_keywords(int $nodeMax, int $keywordMa
  */
 function hmcc_review_test_clean_hmcc_rows(array $baselines): void
 {
-    foreach (array('hmcc_audit', 'hmcc_job', 'hmcc_item', 'hmcc_batch', 'hmcc_event') as $table) {
+    foreach (array('hmcc_audit', 'hmcc_job', 'hmcc_action_suggestion', 'hmcc_item', 'hmcc_batch', 'hmcc_event') as $table) {
         $max = (int) ($baselines[$table . '_max'] ?? 0);
         ps_query("DELETE FROM `$table` WHERE id > ?", array('i', $max));
     }

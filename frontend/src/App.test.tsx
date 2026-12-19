@@ -11,6 +11,10 @@ vi.mock('./pages/ReviewPage', () => ({
   ),
 }));
 
+vi.mock('./pages/ActionsPage', () => ({
+  default: () => <div data-testid="actions-page-stub">Actions workspace</div>,
+}));
+
 afterEach(() => {
   cleanup();
   window.location.hash = '';
@@ -73,6 +77,24 @@ describe('App shell', () => {
       />,
     );
     expect(screen.getByTestId('review-page-stub')).toHaveTextContent('Review 7 55');
+  });
+
+  it('routes #actions to the Actions workspace with the nav item active', () => {
+    expect(parseHashRoute('#actions')).toEqual({ page: 'actions' });
+    window.location.hash = '#actions';
+    render(
+      <App
+        bootstrap={bootstrapWith({
+          library: true,
+          review: true,
+          people: true,
+          actions: true,
+        })}
+      />,
+    );
+    expect(screen.getByTestId('actions-page-stub')).toBeInTheDocument();
+    const actionsLink = screen.getByRole('link', { name: 'Actions' });
+    expect(actionsLink).toHaveClass('hmcc-nav-item-active');
   });
 
   it('hides Review for a viewer without hmcc_review', () => {

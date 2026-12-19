@@ -270,3 +270,95 @@ export interface ReviewListResult {
 }
 
 export type ReviewListResponse = ReviewListResult;
+
+export type ActionSuggestionStatus = 'pending' | 'approved' | 'rejected';
+
+export interface ActionSuggestion {
+  id: number;
+  suggestion_id?: number;
+  resource_id: number;
+  label: string;
+  status: ActionSuggestionStatus | string;
+  confidence: number | null;
+  provider?: string;
+  model: string | null;
+  prompt_version?: string;
+  frame_time_seconds: number | null;
+  evidence_note: string | null;
+  analysis_run?: string | null;
+  reviewed_by?: number | null;
+  reviewed_at?: string | null;
+  created_at?: string | null;
+  title?: string;
+  media_type?: MediaType | string;
+  preview_url?: string;
+  thumb_url?: string;
+  native_url?: string;
+  event_id?: number | null;
+  event_name?: string | null;
+}
+
+export interface ActionPendingResult {
+  items: ActionSuggestion[];
+  total: number;
+  page: number;
+  per_page: number;
+  total_pages?: number;
+}
+
+export interface ActionAssetResult {
+  resource_id: number;
+  resource?: {
+    ref?: number;
+    title?: string;
+    media_type?: string;
+    preview_url?: string;
+    thumb_url?: string;
+    native_url?: string;
+    event_id?: number | null;
+    event_name?: string | null;
+  };
+  actions?: string[];
+  suggestions: ActionSuggestion[];
+}
+
+export interface ActionDecisionResult {
+  id?: number;
+  suggestion_id?: number;
+  resource_id?: number;
+  label?: string;
+  status: ActionSuggestionStatus | string;
+  previous_status?: string;
+  decision?: string;
+  node_ref?: number | null;
+  node_added?: boolean;
+  node_removed?: boolean;
+  node_kept?: boolean;
+  actions?: string[];
+  audit_id?: number;
+}
+
+export interface ActionBackfillResult {
+  created: number;
+  requeued: number;
+  existing: number;
+  skipped: number;
+  limited: boolean;
+  remaining: number;
+  limit: number;
+  requested_limit?: number;
+  resources?: number[];
+  skip_reasons?: Record<string, string>;
+  scope?: Record<string, unknown>;
+  job_actions?: Record<string, string>;
+  audit_id?: number;
+}
+
+export interface ActionPendingFilters {
+  event_id?: number;
+  collection_id?: number;
+  resource_id?: number;
+  label?: string;
+  min_confidence?: number;
+  max_confidence?: number;
+}

@@ -21,6 +21,7 @@ require_once __DIR__ . '/Review/ReviewService.php';
 require_once __DIR__ . '/Review/Finalizer.php';
 require_once __DIR__ . '/People/PeopleService.php';
 require_once __DIR__ . '/Actions/ActionRun.php';
+require_once __DIR__ . '/Actions/ActionService.php';
 
 class ApiException extends \RuntimeException
 {
@@ -165,6 +166,9 @@ class Api
         self::register('people.rename', array(self::class, 'peopleRename'), true);
         self::register('people.ignore', array(self::class, 'peopleIgnore'), true);
         self::register('people.face_crop', array(self::class, 'peopleFaceCrop'));
+        self::register('actions.pending', array(self::class, 'actionsPending'));
+        self::register('actions.asset', array(self::class, 'actionsAsset'));
+        self::register('actions.decide', array(self::class, 'actionsDecide'), true);
         self::register('actions.backfill', array(self::class, 'actionsBackfill'), true);
     }
 
@@ -650,6 +654,78 @@ class Api
         unset($crop['bytes']);
         $crop['size_bytes'] = $bytesLength;
         return $crop;
+    }
+
+    /**
+     * `actions.pending` read: pending action-suggestion review queue.
+     * Accepts nested `filters` and/or top-level filter fields plus page/per_page.
+     */
+    private static function actionsPending(array $input): array
+    {
+        self::requireAuthenticated();
+        $payload = self::reviewPayload($input);
+        $filters = isset($payload['filters']) && is_array($payload['filters'])
+            ? $payload['filters']
+            : array();
+        foreach (array(
+            'event_id', 'collection_id', 'resource_id', 'label',
+            'min_confidence', 'confidence_min', 'max_confidence',
+        ) as $key) {
+            if (array_key_exists($key, $payload)) {
+                $filters[$key] = $payload[$key];
+            }
+        }
+        $page = self::parseActionPagination($payload['page'] ?? null, 1, 'invalid_page');
+        $perPage = self::parseActionPagination(
+            $payload['per_page'] ?? null,
+            \Hmcc\Actions\ActionService::DEFAULT_PER_PAGE,
+            'invalid_per_page'
+        );
+        return \Hmcc\Actions\ActionService::listPending($filters, $page, $perPage, self::currentUserId());
+    }
+
+    /**
+     * `actions.asset` read: all suggestions and current action tags for one
+     * readable asset.
+     */
+    private static function actionsAsset(array $input): array
+    {
+        self::requireAuthenticated();
+        $payload = self::reviewPayload($input);
+        $resourceId = self::requirePositiveInt($payload, 'resource_id');
+        return \Hmcc\Actions\ActionService::listForAsset($resourceId, self::currentUserId());
+    }
+
+    /**
+     * `actions.decide` mutation: explicit human approve/reject/reset pending.
+     * CSRF is enforced by Api::handle and capability/actor by ActionService.
+     */
+    private static function actionsDecide(array $input): array
+    {
+        self::requireAuthenticated();
+        $payload = self::reviewPayload($input);
+        $suggestionId = self::requirePositiveInt($payload, 'suggestion_id');
+        $decision = array_key_exists('decision', $payload) && is_scalar($payload['decision'])
+            ? (string) $payload['decision']
+            : '';
+        return \Hmcc\Actions\ActionService::decide($suggestionId, $decision, self::currentUserId());
+    }
+
+    private static function parseActionPagination($value, int $default, string $code): int
+    {
+        if ($value === null || $value === '') {
+            return $default;
+        }
+        if (is_int($value) && $value > 0) {
+            return $value;
+        }
+        if (is_string($value) && preg_match('/^[0-9]+$/', trim($value))) {
+            $parsed = (int) trim($value);
+            if ($parsed > 0) {
+                return $parsed;
+            }
+        }
+        self::error($code, str_replace('_', ' ', $code) . ' must be a positive integer', 400);
     }
 
     /**

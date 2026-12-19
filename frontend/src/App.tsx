@@ -4,6 +4,7 @@ import LibraryPage from './pages/LibraryPage';
 import EventsPage from './pages/EventsPage';
 import ReviewPage from './pages/ReviewPage';
 import PeoplePage from './pages/PeoplePage';
+import ActionsPage from './pages/ActionsPage';
 
 export interface NavItem {
   id: string;
@@ -140,6 +141,8 @@ export default function App({ bootstrap = null }: AppProps) {
           )
         ) : route.page === 'people' && capabilities.people ? (
           <PeoplePage bootstrap={bootstrap} />
+        ) : route.page === 'actions' ? (
+          <ActionsPage bootstrap={bootstrap} />
         ) : (
           <p className="hmcc-placeholder">Select a workspace.</p>
         )}
