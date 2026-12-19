@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools==75.6.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hmcc-worker"
+version = "0.1.0"
+description = "HMCC FILM ResourceSpace one-stop DAM worker"
+requires-python = ">=3.12"
+dependencies = [
+    "opencv-python-headless==4.10.0.84",
+    "numpy==2.1.3",
+    "scikit-learn==1.6.0",
+    "mysql-connector-python==9.1.0",
+    "boto3==1.35.76",
+]
+
+[tool.setuptools.packages.find]
+include = ["hmcc_worker*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
