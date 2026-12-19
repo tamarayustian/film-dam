@@ -23,11 +23,29 @@ function test_libraryapi()
         'field' => 0,
         'user' => 0,
         'labels' => array(),
+        'event' => 0,
+        'hidden_collections' => array(),
+        'hidden_created' => array(),
+        'person_field' => 0,
+        'person_node_baseline' => array(),
+        'title_field' => 0,
+        'title_node_baseline' => array(),
+        'keyword_max' => 0,
     );
 
     try {
         $token = 'HMCCTEST' . strtoupper(bin2hex(random_bytes(4)));
         $titleField = (int) (\Hmcc\Library::configInt('hmcc_view_title_field', 8));
+        $fixtures['title_field'] = $titleField;
+        $fixtures['title_node_baseline'] = array_map(
+            'intval',
+            ps_array('SELECT ref AS value FROM node WHERE resource_type_field = ?', array('i', $titleField))
+        );
+        $fixtures['keyword_max'] = (int) ps_value(
+            'SELECT COALESCE(MAX(ref), 0) AS value FROM keyword',
+            array(),
+            0
+        );
 
         // ------------------------------------------------------------------
         // 1. Admin search: demo resources, shape, permissions context.
@@ -190,8 +208,28 @@ function test_libraryapi()
         $titleOk = update_field($ref, $titleField, $rootTitle, $fieldErrors, false);
         test_assert($titleOk === true, 'test resource title should save: ' . implode(', ', $fieldErrors));
 
+        // The default configured person field (29) is a single-line text field.
+        $personField = \Hmcc\Library::configInt('hmcc_person_field', 0);
+        $fixtures['person_field'] = $personField;
+        test_assert(
+            $personField === 29,
+            'configured default person field should be 29, got ' . $personField
+        );
+        $personFieldInfo = get_resource_type_field($personField);
+        test_assert(
+            is_array($personFieldInfo)
+                && (int) ($personFieldInfo['type'] ?? -1) === FIELD_TYPE_TEXT_BOX_SINGLE_LINE,
+            'default person field 29 should be a single-line text field, got '
+                . var_export($personFieldInfo, true)
+        );
+        $fixtures['person_node_baseline'] = array_map(
+            'intval',
+            ps_array('SELECT ref AS value FROM node WHERE resource_type_field = ?', array('i', $personField))
+        );
+
         // Configure a test Dynamic Keywords List action field and node refs for
-        // the seeded ten action labels (R4).
+        // the seeded ten action labels (R4). The 'smiling' node deliberately has
+        // a display name different from its label to prove node_ref mapping.
         $fieldTitle = 'HMCC Test Actions ' . $token;
         $fieldRef = create_resource_type_field(
             $fieldTitle,
@@ -208,7 +246,8 @@ function test_libraryapi()
         foreach ($seedLabels as $labelRow) {
             $label = (string) $labelRow['label'];
             $fixtures['labels'][$label] = $labelRow['node_ref'] === null ? null : (int) $labelRow['node_ref'];
-            $nodeRef = set_node(null, $fieldRef, $label, null, null);
+            $nodeName = $label === 'smiling' ? 'Smiling Display ' . $token : $label;
+            $nodeRef = set_node(null, $fieldRef, $nodeName, null, null);
             test_assert((int) $nodeRef > 0, "action label node '$label' should be created");
             if ((int) $nodeRef > 0) {
                 $actionLabelNodes[$label] = (int) $nodeRef;
@@ -250,8 +289,9 @@ function test_libraryapi()
         test_assert(($asset['can_edit'] ?? null) === true, 'admin should have can_edit=true');
         test_assert(
             in_array('title', $asset['editable_fields'] ?? array(), true)
-                && in_array('actions', $asset['editable_fields'] ?? array(), true),
-            'admin editable_fields should include title and actions, got ' . var_export($asset['editable_fields'] ?? null, true)
+                && in_array('actions', $asset['editable_fields'] ?? array(), true)
+                && in_array('people', $asset['editable_fields'] ?? array(), true),
+            'admin editable_fields should include title, actions and people, got ' . var_export($asset['editable_fields'] ?? null, true)
         );
         test_assert(
             str_contains((string) ($asset['native_url'] ?? ''), 'pages/view.php')
@@ -354,18 +394,143 @@ function test_libraryapi()
             'rejected action label must not change existing actions'
         );
 
-        // Unknown person without an existing person node is rejected.
-        $badPerson = \Hmcc\Api::handle('library.update_meta', array(
+        // The edited action stored the node referenced by hmcc_action_label.node_ref,
+        // whose node name ('Smiling Display ...') differs from the label.
+        $smilingNodeId = (int) ($actionLabelNodes['smiling'] ?? 0);
+        $storedActionNodes = array_map('intval', get_resource_nodes($ref, $fieldRef, false));
+        test_assert(
+            $smilingNodeId > 0 && in_array($smilingNodeId, $storedActionNodes, true),
+            'smiling edit should store the node referenced by hmcc_action_label.node_ref'
+        );
+
+        // A node_ref pointing at a node outside the configured action field is
+        // treated as unavailable (no name fallback) for both edit and search.
+        $otherFieldNode = (int) ps_value(
+            'SELECT ref AS value FROM node WHERE resource_type_field <> ? LIMIT 1',
+            array('i', $fieldRef),
+            0
+        );
+        test_assert($otherFieldNode > 0, 'test should find a node outside the action field');
+        ps_query(
+            "UPDATE hmcc_action_label SET node_ref = ? WHERE label = 'praying'",
+            array('i', $otherFieldNode)
+        );
+        $unavailableAction = \Hmcc\Api::handle('library.update_meta', array(
             'ref' => $ref,
             'csrf_token' => $adminToken,
-            'patch' => array('people' => array('No Such Person ' . $token)),
+            'patch' => array('actions' => array('praying')),
         ));
         test_assert(
-            is_array($badPerson)
-                && ($badPerson['ok'] ?? null) === false
-                && ($badPerson['status'] ?? null) === 400
-                && ($badPerson['error']['code'] ?? null) === 'unknown_person',
-            'unknown person should be rejected with 400 unknown_person, got ' . var_export($badPerson, true)
+            is_array($unavailableAction)
+                && ($unavailableAction['ok'] ?? null) === false
+                && ($unavailableAction['status'] ?? null) === 400
+                && ($unavailableAction['error']['code'] ?? null) === 'action_label_unavailable',
+            'node_ref outside the configured action field should be rejected with 400 action_label_unavailable, got '
+                . var_export($unavailableAction, true)
+        );
+        $unavailableSearch = \Hmcc\Library::search(array('q' => $token, 'action' => 'praying'), 1, 10);
+        test_assert(
+            (int) ($unavailableSearch['total'] ?? -1) === 0,
+            'action search must not match when the label node_ref is invalid'
+        );
+        ps_query(
+            "UPDATE hmcc_action_label SET node_ref = ? WHERE label = 'praying'",
+            array('i', (int) $actionLabelNodes['praying'])
+        );
+        $restoredPrayingSearch = \Hmcc\Library::search(array('q' => $token, 'action' => 'praying'), 1, 10);
+        test_assert(
+            in_array((int) $ref, array_column($restoredPrayingSearch['items'] ?? array(), 'ref'), true),
+            'restored node_ref should make action search match again'
+        );
+
+        // ------------------------------------------------------------------
+        // 3a. People default text field (29): read, filter, edit, clear.
+        // ------------------------------------------------------------------
+        $alice = 'Alice ' . $token;
+        $bob = 'Bob ' . $token;
+        $peopleEdit = \Hmcc\Api::handle('library.update_meta', array(
+            'ref' => $ref,
+            'csrf_token' => $adminToken,
+            'patch' => array('people' => array($bob, $alice)),
+        ));
+        $expectedPeople = array($alice, $bob);
+        sort($expectedPeople, SORT_STRING);
+        test_assert(
+            is_array($peopleEdit)
+                && ($peopleEdit['ok'] ?? null) === true
+                && ($peopleEdit['data']['people'] ?? null) === $expectedPeople,
+            'admin should edit people on the default text field, got ' . var_export($peopleEdit, true)
+        );
+        $freshPeopleAsset = \Hmcc\Library::asset($ref);
+        test_assert(
+            ($freshPeopleAsset['people'] ?? null) === $expectedPeople,
+            'edited people should persist in asset(), got ' . var_export($freshPeopleAsset['people'] ?? null, true)
+        );
+        $aliceSearch = \Hmcc\Library::search(array('person' => $alice), 1, 10);
+        $aliceItem = null;
+        foreach ($aliceSearch['items'] ?? array() as $item) {
+            if ((int) ($item['ref'] ?? 0) === (int) $ref) {
+                $aliceItem = $item;
+            }
+        }
+        test_assert(
+            (int) ($aliceSearch['total'] ?? -1) === 1
+                && $aliceItem !== null
+                && ($aliceItem['people'] ?? null) === $expectedPeople,
+            'person filter should match the text-field person and return people, got '
+                . var_export($aliceSearch, true)
+        );
+        $bobSearch = \Hmcc\Library::search(array('q' => $token, 'person' => $bob), 1, 10);
+        test_assert(
+            in_array((int) $ref, array_column($bobSearch['items'] ?? array(), 'ref'), true),
+            'person filter should match any comma-separated person name'
+        );
+        $missingPersonSearch = \Hmcc\Library::search(array('person' => 'Nobody ' . $token), 1, 10);
+        test_assert(
+            (int) ($missingPersonSearch['total'] ?? -1) === 0,
+            'unknown person filter should return no results'
+        );
+        $peopleClear = \Hmcc\Api::handle('library.update_meta', array(
+            'ref' => $ref,
+            'csrf_token' => $adminToken,
+            'patch' => array('people' => array()),
+        ));
+        test_assert(
+            is_array($peopleClear)
+                && ($peopleClear['ok'] ?? null) === true
+                && ($peopleClear['data']['people'] ?? null) === array(),
+            'empty people list should clear text-field people, got ' . var_export($peopleClear, true)
+        );
+        $afterClearSearch = \Hmcc\Library::search(array('person' => $alice), 1, 10);
+        test_assert(
+            (int) ($afterClearSearch['total'] ?? -1) === 0,
+            'cleared people should no longer match person filter'
+        );
+        $badPeopleShape = \Hmcc\Api::handle('library.update_meta', array(
+            'ref' => $ref,
+            'csrf_token' => $adminToken,
+            'patch' => array('people' => 'not-a-list'),
+        ));
+        test_assert(
+            is_array($badPeopleShape)
+                && ($badPeopleShape['ok'] ?? null) === false
+                && ($badPeopleShape['status'] ?? null) === 400
+                && ($badPeopleShape['error']['code'] ?? null) === 'invalid_people',
+            'non-list people should be rejected with 400 invalid_people, got '
+                . var_export($badPeopleShape, true)
+        );
+        $badPeopleName = \Hmcc\Api::handle('library.update_meta', array(
+            'ref' => $ref,
+            'csrf_token' => $adminToken,
+            'patch' => array('people' => array('   ')),
+        ));
+        test_assert(
+            is_array($badPeopleName)
+                && ($badPeopleName['ok'] ?? null) === false
+                && ($badPeopleName['status'] ?? null) === 400
+                && ($badPeopleName['error']['code'] ?? null) === 'invalid_people',
+            'blank person name should be rejected with 400 invalid_people, got '
+                . var_export($badPeopleName, true)
         );
 
         // Empty title is rejected.
@@ -379,6 +544,143 @@ function test_libraryapi()
                 && ($badTitle['ok'] ?? null) === false
                 && ($badTitle['status'] ?? null) === 400,
             'empty title should be rejected with 400, got ' . var_export($badTitle, true)
+        );
+
+        // ------------------------------------------------------------------
+        // 3b. Event fixtures: hmcc_event/hmcc_item search filter and name.
+        // ------------------------------------------------------------------
+        $eventDate = date('Y-m-d');
+        $eventName = 'HMCC Test Event ' . $token;
+        $eventSlug = 'hmcc-test-' . strtolower($token);
+        ps_query(
+            'INSERT INTO hmcc_event (event_date, display_name, event_slug, library_workspace_id, timezone)
+             VALUES (?, ?, ?, ?, ?)',
+            array('s', $eventDate, 's', $eventName, 's', $eventSlug, 'i', 0, 's', 'Asia/Hong_Kong')
+        );
+        $eventId = (int) sql_insert_id();
+        $fixtures['event'] = $eventId;
+        test_assert($eventId > 0, 'test hmcc_event fixture should be created');
+        ps_query(
+            'INSERT INTO hmcc_item
+                (resource_id, event_id, batch_id, original_filename, file_sha256, analysis_state, review_state, deferred)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+            array(
+                'i', $ref,
+                'i', $eventId,
+                'i', 0,
+                's', 'hmcc-test-' . strtolower($token) . '.jpg',
+                's', hash('sha256', $token),
+                's', 'ready',
+                's', 'keep',
+                'i', 0,
+            )
+        );
+        $eventSearch = \Hmcc\Library::search(array('event_id' => $eventId), 1, 10);
+        $eventItem = null;
+        foreach ($eventSearch['items'] ?? array() as $item) {
+            if ((int) ($item['ref'] ?? 0) === (int) $ref) {
+                $eventItem = $item;
+            }
+        }
+        test_assert(
+            (int) ($eventSearch['total'] ?? -1) === 1
+                && $eventItem !== null
+                && (int) ($eventItem['event_id'] ?? 0) === $eventId,
+            'event_id filter should return only the fixture event resource, got '
+                . var_export($eventSearch, true)
+        );
+        $unknownEventSearch = \Hmcc\Library::search(array('event_id' => 999999), 1, 10);
+        test_assert(
+            (int) ($unknownEventSearch['total'] ?? -1) === 0
+                && ($unknownEventSearch['items'] ?? null) === array(),
+            'unknown event_id should return empty results'
+        );
+        $eventAssetEnv = \Hmcc\Api::handle('library.asset', array('ref' => $ref));
+        test_assert(
+            ($eventAssetEnv['ok'] ?? null) === true
+                && ($eventAssetEnv['data']['event_name'] ?? null) === $eventName,
+            'asset event_name should reflect hmcc_item/hmcc_event fixture, got '
+                . var_export($eventAssetEnv, true)
+        );
+
+        // ------------------------------------------------------------------
+        // 3c. Hidden _Review/_Quarantine collections are excluded from search
+        //     (bounded SQL predicates) and return 403 from library.asset.
+        // ------------------------------------------------------------------
+        $hiddenIds = array();
+        foreach (array('_Review', '_Quarantine') as $hiddenName) {
+            $existingCollection = (int) ps_value(
+                'SELECT ref AS value FROM collection WHERE name = ? LIMIT 1',
+                array('s', $hiddenName),
+                0
+            );
+            if ($existingCollection > 0) {
+                $hiddenIds[$hiddenName] = $existingCollection;
+            } else {
+                ps_query(
+                    'INSERT INTO collection (name, user, created, public, allow_changes, cant_delete, type)
+                     VALUES (?, 1, NOW(), 0, 0, 0, 0)',
+                    array('s', $hiddenName)
+                );
+                $hiddenIds[$hiddenName] = (int) sql_insert_id();
+                $fixtures['hidden_created'][$hiddenName] = true;
+            }
+            $fixtures['hidden_collections'][$hiddenName] = $hiddenIds[$hiddenName];
+            test_assert($hiddenIds[$hiddenName] > 0, "hidden collection fixture '$hiddenName' should exist");
+        }
+        foreach (array('_Review', '_Quarantine') as $hiddenName) {
+            $hiddenCollectionId = $hiddenIds[$hiddenName];
+            ps_query(
+                'DELETE FROM collection_resource WHERE resource = ? AND collection IN (?, ?)',
+                array('i', $ref, 'i', $hiddenIds['_Review'], 'i', $hiddenIds['_Quarantine'])
+            );
+            ps_query(
+                'INSERT INTO collection_resource (collection, resource) VALUES (?, ?)',
+                array('i', $hiddenCollectionId, 'i', $ref)
+            );
+            $hiddenSearch = \Hmcc\Library::search(array('q' => $token), 1, 10);
+            test_assert(
+                (int) ($hiddenSearch['total'] ?? -1) === 0
+                    && !in_array((int) $ref, array_column($hiddenSearch['items'] ?? array(), 'ref'), true),
+                "resource in $hiddenName must be absent from library.search, got "
+                    . var_export($hiddenSearch, true)
+            );
+            $hiddenAssetEnv = \Hmcc\Api::handle('library.asset', array('ref' => $ref));
+            test_assert(
+                is_array($hiddenAssetEnv)
+                    && ($hiddenAssetEnv['ok'] ?? null) === false
+                    && ($hiddenAssetEnv['status'] ?? null) === 403
+                    && ($hiddenAssetEnv['error']['code'] ?? null) === 'forbidden',
+                "resource in $hiddenName must return 403 from library.asset, got "
+                    . var_export($hiddenAssetEnv, true)
+            );
+        }
+        ps_query(
+            'DELETE FROM collection_resource WHERE resource = ? AND collection IN (?, ?)',
+            array('i', $ref, 'i', $hiddenIds['_Review'], 'i', $hiddenIds['_Quarantine'])
+        );
+        $visibleAgain = \Hmcc\Library::search(array('q' => $token), 1, 10);
+        test_assert(
+            in_array((int) $ref, array_column($visibleAgain['items'] ?? array(), 'ref'), true),
+            'resource should be visible again after leaving hidden collections'
+        );
+        $visibleAssetAgain = \Hmcc\Api::handle('library.asset', array('ref' => $ref));
+        test_assert(
+            ($visibleAssetAgain['ok'] ?? null) === true,
+            'resource asset should be readable again after leaving hidden collections'
+        );
+        $hiddenPagination1 = \Hmcc\Library::search(array(), 1, 5);
+        $hiddenPagination2 = \Hmcc\Library::search(array(), 2, 5);
+        test_assert(
+            count($hiddenPagination1['items'] ?? array()) === 5
+                && count($hiddenPagination2['items'] ?? array()) === 5
+                && count(array_intersect(
+                    array_column($hiddenPagination1['items'] ?? array(), 'ref'),
+                    array_column($hiddenPagination2['items'] ?? array(), 'ref')
+                )) === 0
+                && (int) ($hiddenPagination1['total'] ?? -1) === (int) ($hiddenPagination2['total'] ?? -2)
+                && (int) ($hiddenPagination1['total'] ?? 0) > 5,
+            'pagination with hidden collections present should stay bounded and distinct'
         );
 
         // ------------------------------------------------------------------
@@ -515,6 +817,9 @@ function hmcc_library_test_cleanup(array $fixtures, $savedConfig, $savedActionGl
 {
     setup_user(get_user(1));
 
+    $resourceRef = (int) ($fixtures['resource'] ?? 0);
+    $eventId = (int) ($fixtures['event'] ?? 0);
+
     // Restore seeded action-label node references.
     if (is_array($fixtures['labels'] ?? null)) {
         foreach ($fixtures['labels'] as $label => $originalRef) {
@@ -544,8 +849,37 @@ function hmcc_library_test_cleanup(array $fixtures, $savedConfig, $savedActionGl
     }
     $GLOBALS['hmcc_action_field'] = $savedActionGlobal;
 
-    // Delete the test resource (nodes, data, custom access, collection links).
-    $resourceRef = (int) ($fixtures['resource'] ?? 0);
+    // Delete event/item fixtures.
+    if ($resourceRef > 0) {
+        ps_query('DELETE FROM hmcc_item WHERE resource_id = ?', array('i', $resourceRef));
+    }
+    if ($eventId > 0) {
+        ps_query('DELETE FROM hmcc_item WHERE event_id = ?', array('i', $eventId));
+        ps_query('DELETE FROM hmcc_event WHERE id = ?', array('i', $eventId));
+    }
+
+    // Remove hidden-collection fixture links; only delete collections created
+    // by this test (pre-existing _Review/_Quarantine collections stay).
+    if ($resourceRef > 0) {
+        foreach (($fixtures['hidden_collections'] ?? array()) as $collectionId) {
+            $collectionId = (int) $collectionId;
+            if ($collectionId > 0) {
+                ps_query(
+                    'DELETE FROM collection_resource WHERE collection = ? AND resource = ?',
+                    array('i', $collectionId, 'i', $resourceRef)
+                );
+            }
+        }
+    }
+    foreach (($fixtures['hidden_created'] ?? array()) as $hiddenName => $created) {
+        if ($created && isset($fixtures['hidden_collections'][$hiddenName])) {
+            $collectionId = (int) $fixtures['hidden_collections'][$hiddenName];
+            ps_query('DELETE FROM collection_resource WHERE collection = ?', array('i', $collectionId));
+            ps_query('DELETE FROM collection WHERE ref = ?', array('i', $collectionId));
+        }
+    }
+
+    // Delete the test resource (nodes, data, custom access, collection links, keywords).
     if ($resourceRef > 0) {
         ps_query('DELETE FROM resource_custom_access WHERE resource = ?', array('i', $resourceRef));
         delete_resource($resourceRef);
@@ -553,20 +887,106 @@ function hmcc_library_test_cleanup(array $fixtures, $savedConfig, $savedActionGl
         ps_query('DELETE FROM resource_custom_access WHERE resource = ?', array('i', $resourceRef));
         ps_query('DELETE FROM resource_node WHERE resource = ?', array('i', $resourceRef));
         ps_query('DELETE FROM resource_data WHERE resource = ?', array('i', $resourceRef));
+        ps_query('DELETE FROM resource_keyword WHERE resource = ?', array('i', $resourceRef));
         ps_query('DELETE FROM collection_resource WHERE resource = ?', array('i', $resourceRef));
         ps_query('DELETE FROM resource_log WHERE resource = ?', array('i', $resourceRef));
+        ps_query('DELETE FROM hmcc_item WHERE resource_id = ?', array('i', $resourceRef));
         ps_query('DELETE FROM resource WHERE ref = ?', array('i', $resourceRef));
+    }
+
+    // Delete person-field text nodes created by this test.
+    $personField = (int) ($fixtures['person_field'] ?? 0);
+    $personBaseline = array_map('intval', $fixtures['person_node_baseline'] ?? array());
+    if ($personField > 0) {
+        $personNodes = array_map(
+            'intval',
+            ps_array('SELECT ref AS value FROM node WHERE resource_type_field = ?', array('i', $personField))
+        );
+        $newPersonNodes = array_values(array_diff($personNodes, $personBaseline));
+        foreach (array_chunk($newPersonNodes, 200) as $chunk) {
+            if (empty($chunk)) {
+                continue;
+            }
+            ps_query(
+                'DELETE FROM resource_node WHERE node IN (' . ps_param_insert(count($chunk)) . ')',
+                ps_param_fill($chunk, 'i')
+            );
+            ps_query(
+                'DELETE FROM node_keyword WHERE node IN (' . ps_param_insert(count($chunk)) . ')',
+                ps_param_fill($chunk, 'i')
+            );
+            ps_query(
+                'DELETE FROM node WHERE ref IN (' . ps_param_insert(count($chunk)) . ')',
+                ps_param_fill($chunk, 'i')
+            );
+        }
+    }
+
+    // Delete title-field nodes created by this test.
+    $titleField = (int) ($fixtures['title_field'] ?? 0);
+    $titleBaseline = array_map('intval', $fixtures['title_node_baseline'] ?? array());
+    if ($titleField > 0) {
+        $titleNodes = array_map(
+            'intval',
+            ps_array('SELECT ref AS value FROM node WHERE resource_type_field = ?', array('i', $titleField))
+        );
+        $newTitleNodes = array_values(array_diff($titleNodes, $titleBaseline));
+        foreach (array_chunk($newTitleNodes, 200) as $chunk) {
+            if (empty($chunk)) {
+                continue;
+            }
+            ps_query(
+                'DELETE FROM resource_node WHERE node IN (' . ps_param_insert(count($chunk)) . ')',
+                ps_param_fill($chunk, 'i')
+            );
+            ps_query(
+                'DELETE FROM node_keyword WHERE node IN (' . ps_param_insert(count($chunk)) . ')',
+                ps_param_fill($chunk, 'i')
+            );
+            ps_query(
+                'DELETE FROM node WHERE ref IN (' . ps_param_insert(count($chunk)) . ')',
+                ps_param_fill($chunk, 'i')
+            );
+        }
     }
 
     // Delete the test Dynamic Keywords List field and its nodes.
     $fieldRef = (int) ($fixtures['field'] ?? 0);
     if ($fieldRef > 0) {
+        $fieldNodes = array_map(
+            'intval',
+            ps_array('SELECT ref AS value FROM node WHERE resource_type_field = ?', array('i', $fieldRef))
+        );
+        ps_query('DELETE FROM resource_keyword WHERE resource_type_field = ?', array('i', $fieldRef));
+        foreach (array_chunk($fieldNodes, 200) as $chunk) {
+            if (empty($chunk)) {
+                continue;
+            }
+            ps_query(
+                'DELETE FROM resource_node WHERE node IN (' . ps_param_insert(count($chunk)) . ')',
+                ps_param_fill($chunk, 'i')
+            );
+            ps_query(
+                'DELETE FROM node_keyword WHERE node IN (' . ps_param_insert(count($chunk)) . ')',
+                ps_param_fill($chunk, 'i')
+            );
+        }
         delete_resource_type_field($fieldRef);
         ps_query('DELETE FROM resource_type_field_resource_type WHERE resource_type_field = ?', array('i', $fieldRef));
-        ps_query('DELETE FROM node_keyword WHERE node = (SELECT ref FROM node WHERE resource_type_field = ? LIMIT 1)', array('i', $fieldRef));
-        ps_query('DELETE FROM resource_node WHERE node IN (SELECT ref FROM node WHERE resource_type_field = ?)', array('i', $fieldRef));
         ps_query('DELETE FROM node WHERE resource_type_field = ?', array('i', $fieldRef));
         ps_query('DELETE FROM resource_type_field WHERE ref = ?', array('i', $fieldRef));
+    }
+
+    // Delete keywords created by this test that are no longer referenced.
+    $keywordMax = (int) ($fixtures['keyword_max'] ?? 0);
+    if ($keywordMax > 0) {
+        ps_query(
+            'DELETE FROM keyword
+              WHERE ref > ?
+                AND ref NOT IN (SELECT keyword FROM node_keyword)
+                AND ref NOT IN (SELECT keyword FROM resource_keyword)',
+            array('i', $keywordMax)
+        );
     }
 
     // Delete the test user and any collections created for it by setup_user().

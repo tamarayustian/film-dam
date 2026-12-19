@@ -10,9 +10,14 @@
 
 namespace Hmcc;
 
+require_once __DIR__ . '/../hooks/all.php';
+
 class Library
 {
     public const DEFAULT_PER_PAGE = 48;
+
+    /** @var list<array{sql:string,params:array}>|null */
+    private static ?array $searchPipelineFilters = null;
 
     /**
      * Resolve an integer plugin setting, preferring stored plugin config over
@@ -60,6 +65,7 @@ class Library
         }
 
         $tokens = array();
+        $sqlFilters = array();
 
         $actionFilter = isset($filters['action']) && is_scalar($filters['action'])
             ? trim((string) $filters['action'])
@@ -67,13 +73,11 @@ class Library
         if ($actionFilter !== '') {
             $actionField = self::configInt('hmcc_action_field', 0);
             $labels = self::actionLabels();
-            $nodeId = $actionField > 0 && isset($labels[$actionFilter])
-                ? (int) get_node_id($actionFilter, $actionField)
-                : 0;
-            if ($nodeId <= 0) {
+            $actionMap = $actionField > 0 ? self::actionNodeMap($actionField) : array();
+            if (!isset($labels[$actionFilter]) || !isset($actionMap[$actionFilter])) {
                 return $empty;
             }
-            $tokens[] = '@@' . $nodeId;
+            $tokens[] = '@@' . $actionMap[$actionFilter];
         }
 
         $personFilter = isset($filters['person']) && is_scalar($filters['person'])
@@ -81,11 +85,21 @@ class Library
             : '';
         if ($personFilter !== '') {
             $personField = self::configInt('hmcc_person_field', 0);
-            $nodeId = $personField > 0 ? (int) get_node_id($personFilter, $personField) : 0;
-            if ($nodeId <= 0) {
+            $personMode = self::personFieldMode($personField);
+            if ($personMode === 'text') {
+                $sqlFilters[] = array(
+                    'sql' => 'EXISTS (SELECT 1 FROM resource_node hmcc_person_rn INNER JOIN node hmcc_person_n ON hmcc_person_n.ref = hmcc_person_rn.node WHERE hmcc_person_rn.resource = r.ref AND hmcc_person_n.resource_type_field = ? AND (hmcc_person_n.name = ? OR FIND_IN_SET(?, REPLACE(hmcc_person_n.name, \', \', \',\')) > 0))',
+                    'params' => array('i', $personField, 's', $personFilter, 's', $personFilter),
+                );
+            } elseif ($personMode === 'nodes') {
+                $nodeId = (int) get_node_id($personFilter, $personField);
+                if ($nodeId <= 0) {
+                    return $empty;
+                }
+                $tokens[] = '@@' . $nodeId;
+            } else {
                 return $empty;
             }
-            $tokens[] = '@@' . $nodeId;
         }
 
         $searchParts = array($q);
@@ -94,20 +108,22 @@ class Library
         }
         $searchString = trim(implode(' ', array_filter($searchParts, static fn($part) => $part !== '')));
 
-        $eventRefs = null;
         if (isset($filters['event_id']) && $filters['event_id'] !== '' && $filters['event_id'] !== null) {
             $eventId = is_numeric($filters['event_id']) ? (int) $filters['event_id'] : 0;
             if ($eventId <= 0) {
                 return $empty;
             }
-            $eventRefs = self::eventResourceRefSet($eventId);
-            if (empty($eventRefs)) {
+            $eventFilter = self::eventSearchCondition($eventId);
+            if ($eventFilter === null) {
                 return $empty;
             }
+            $sqlFilters[] = $eventFilter;
         }
 
-        $hiddenRefs = self::hiddenResourceRefSet();
-        $fullScan = !empty($hiddenRefs) || $eventRefs !== null;
+        $hiddenFilter = self::hiddenSearchCondition();
+        if ($hiddenFilter !== null) {
+            array_unshift($sqlFilters, $hiddenFilter);
+        }
 
         $sortMap = array(
             'date_desc' => array('date', 'desc'),
@@ -119,17 +135,21 @@ class Library
         list($orderBy, $sortDir) = $sortMap[$sortKey] ?? $sortMap['date_desc'];
 
         $offset = ($page - 1) * $perPage;
-        $fetchRows = $fullScan ? array(0, -1) : array($offset, $perPage);
-        $result = do_search(
-            search: $searchString,
-            restypes: $restypes,
-            order_by: $orderBy,
-            archive: '0',
-            fetchrows: $fetchRows,
-            sort: $sortDir,
-            stats_logging: false,
-            return_refs_only: true
-        );
+        self::$searchPipelineFilters = $sqlFilters;
+        try {
+            $result = do_search(
+                search: $searchString,
+                restypes: $restypes,
+                order_by: $orderBy,
+                archive: '0',
+                fetchrows: array($offset, $perPage),
+                sort: $sortDir,
+                stats_logging: false,
+                return_refs_only: true
+            );
+        } finally {
+            self::$searchPipelineFilters = null;
+        }
 
         $rows = is_array($result) && isset($result['data']) && is_array($result['data'])
             ? $result['data']
@@ -143,20 +163,8 @@ class Library
             }
         }
 
-        if ($fullScan) {
-            if (!empty($hiddenRefs)) {
-                $refs = array_values(array_filter($refs, static fn($ref) => !isset($hiddenRefs[$ref])));
-            }
-            if ($eventRefs !== null) {
-                $refs = array_values(array_filter($refs, static fn($ref) => isset($eventRefs[$ref])));
-            }
-            $total = count($refs);
-            $pageRefs = array_slice($refs, $offset, $perPage);
-        } else {
-            $total = (int) ($result['total'] ?? count($refs));
-            $pageRefs = array_slice($refs, 0, $perPage);
-        }
-
+        $total = (int) ($result['total'] ?? 0);
+        $pageRefs = array_slice($refs, 0, $perPage);
         if (empty($pageRefs)) {
             return array('items' => array(), 'total' => $total, 'page' => $page, 'per_page' => $perPage);
         }
@@ -167,6 +175,28 @@ class Library
             'page' => $page,
             'per_page' => $perPage,
         );
+    }
+
+    /**
+     * Apply library-scoped SQL predicates inside core do_search().
+     *
+     * @param mixed $sqlFilter PreparedStatementQuery built by search_filter()
+     */
+    public static function applySearchPipelineFilters($sqlFilter): void
+    {
+        if (self::$searchPipelineFilters === null || !($sqlFilter instanceof \PreparedStatementQuery)) {
+            return;
+        }
+        foreach (self::$searchPipelineFilters as $filter) {
+            if (!is_array($filter) || ($filter['sql'] ?? '') === '') {
+                continue;
+            }
+            if ($sqlFilter->sql !== '') {
+                $sqlFilter->sql .= ' AND ';
+            }
+            $sqlFilter->sql .= $filter['sql'];
+            $sqlFilter->parameters = array_merge($sqlFilter->parameters, $filter['params'] ?? array());
+        }
     }
 
     /**
@@ -185,8 +215,9 @@ class Library
         $fieldData = get_resource_field_data_batch(array($ref), true, false);
         $fields = $fieldData[$ref] ?? array();
 
+        $personMode = self::personFieldMode($personField);
         $nodeFields = array_values(array_filter(
-            array($actionField, $personField),
+            array($actionField, $personMode === 'nodes' ? $personField : 0),
             static fn($field) => $field > 0
         ));
         $nodes = !empty($nodeFields)
@@ -194,6 +225,7 @@ class Library
             : array();
         $resourceNodes = $nodes[$ref] ?? array();
         $nodeNames = self::nodeNames($nodes);
+        $actionLabelByNode = $actionField > 0 ? self::actionLabelsByNode($actionField) : array();
 
         $mediaType = self::mediaType($resourceData);
         $events = self::eventInfo(array($ref));
@@ -209,8 +241,8 @@ class Library
             'preview_url' => self::previewUrl($ref, $resourceData, $mediaType),
             'download_url' => self::downloadUrl($ref, $resourceData),
             'native_url' => self::nativeUrl($ref),
-            'people' => self::namesForField($resourceNodes, $personField, $nodeNames),
-            'actions' => self::namesForField($resourceNodes, $actionField, $nodeNames),
+            'people' => self::peopleForResource($personField, $personMode, $resourceNodes, $nodeNames, $fields),
+            'actions' => self::actionNamesForField($resourceNodes, $actionField, $nodeNames, $actionLabelByNode),
             'event_name' => $eventName,
             'can_edit' => $canEdit,
             'editable_fields' => $canEdit ? self::editableFields() : array(),
@@ -265,17 +297,27 @@ class Library
             if (!is_array($actionInfo) || !self::isFixedListFieldType((int) ($actionInfo['type'] ?? -1))) {
                 Api::error('action_field_unavailable', 'Action field is not a fixed list field', 400);
             }
-            $actionNodeIds = self::resolveActionNodes($patch['actions']);
+            $actionNodeIds = self::resolveActionNodes($patch['actions'], self::actionNodeMap($actionField));
         }
 
         $personNodeIds = null;
+        $personNames = null;
+        $personMode = null;
         $personField = 0;
         if (array_key_exists('people', $patch) && $patch['people'] !== null) {
             $personField = self::configInt('hmcc_person_field', 0);
             if ($personField <= 0 || !self::fieldExists($personField)) {
                 Api::error('person_field_unavailable', 'Person field is not configured', 400);
             }
-            $personNodeIds = self::resolvePersonNodes($patch['people']);
+            $personMode = self::personFieldMode($personField);
+            if ($personMode === null) {
+                Api::error('person_field_unavailable', 'Person field type is not supported', 400);
+            }
+            if ($personMode === 'text') {
+                $personNames = self::resolvePersonNames($patch['people']);
+            } else {
+                $personNodeIds = self::resolvePersonNodes($patch['people']);
+            }
         }
 
         if ($newTitle !== null) {
@@ -290,7 +332,9 @@ class Library
         if ($actionNodeIds !== null) {
             self::applyNodeSet($ref, $actionField, $actionNodeIds, true);
         }
-        if ($personNodeIds !== null) {
+        if ($personMode === 'text' && $personNames !== null) {
+            self::applyTextPeople($ref, $personField, $personNames);
+        } elseif ($personNodeIds !== null) {
             self::applyNodeSet($ref, $personField, $personNodeIds, false);
         }
 
@@ -340,12 +384,14 @@ class Library
 
         $resourceData = get_resource_data_batch($refs);
         $fieldData = get_resource_field_data_batch($refs, true, false);
+        $personMode = self::personFieldMode($personField);
         $nodeFields = array_values(array_filter(
-            array($actionField, $personField),
+            array($actionField, $personMode === 'nodes' ? $personField : 0),
             static fn($field) => $field > 0
         ));
         $nodes = !empty($nodeFields) ? get_resource_nodes_batch($refs, $nodeFields, false) : array();
         $nodeNames = self::nodeNames($nodes);
+        $actionLabelByNode = $actionField > 0 ? self::actionLabelsByNode($actionField) : array();
         $events = self::eventInfo($refs);
 
         $items = array();
@@ -369,8 +415,8 @@ class Library
                 'preview_url' => self::previewUrl($ref, $data, $mediaType),
                 'media_type' => $mediaType,
                 'event_id' => isset($events[$ref]['event_id']) ? $events[$ref]['event_id'] : null,
-                'people' => self::namesForField($resourceNodes, $personField, $nodeNames),
-                'actions' => self::namesForField($resourceNodes, $actionField, $nodeNames),
+                'people' => self::peopleForResource($personField, $personMode, $resourceNodes, $nodeNames, $fieldData[$ref] ?? array()),
+                'actions' => self::actionNamesForField($resourceNodes, $actionField, $nodeNames, $actionLabelByNode),
                 'can_edit' => (bool) get_edit_access($ref),
             );
         }
@@ -587,32 +633,55 @@ class Library
     }
 
     /**
-     * @return array<int,true>
+     * Bounded SQL predicate selecting resources linked to an event.
+     *
+     * @return array{sql:string,params:array}|null
      */
-    private static function eventResourceRefSet(int $eventId): array
+    private static function eventSearchCondition(int $eventId): ?array
     {
-        $rows = ps_query(
-            'SELECT resource_id FROM hmcc_item WHERE event_id = ?',
+        $itemCount = (int) ps_value(
+            'SELECT COUNT(*) AS value FROM hmcc_item WHERE event_id = ?',
+            array('i', $eventId),
+            0
+        );
+        if ($itemCount > 0) {
+            return array(
+                'sql' => 'EXISTS (SELECT 1 FROM hmcc_item hmcc_event_i WHERE hmcc_event_i.resource_id = r.ref AND hmcc_event_i.event_id = ?)',
+                'params' => array('i', $eventId),
+            );
+        }
+        $event = ps_query(
+            'SELECT final_collection_id FROM hmcc_event WHERE id = ?',
             array('i', $eventId)
         );
-        $refs = array_map('intval', array_column($rows, 'resource_id'));
-        if (empty($refs)) {
-            $event = ps_query(
-                'SELECT final_collection_id FROM hmcc_event WHERE id = ?',
-                array('i', $eventId)
-            );
-            $collectionId = isset($event[0]['final_collection_id'])
-                ? (int) $event[0]['final_collection_id']
-                : 0;
-            if ($collectionId > 0) {
-                $collectionRows = ps_query(
-                    'SELECT resource FROM collection_resource WHERE collection = ?',
-                    array('i', $collectionId)
-                );
-                $refs = array_map('intval', array_column($collectionRows, 'resource'));
-            }
+        $collectionId = isset($event[0]['final_collection_id'])
+            ? (int) $event[0]['final_collection_id']
+            : 0;
+        if ($collectionId <= 0) {
+            return null;
         }
-        return array_fill_keys(array_values(array_filter($refs)), true);
+        return array(
+            'sql' => 'EXISTS (SELECT 1 FROM collection_resource hmcc_event_cr WHERE hmcc_event_cr.resource = r.ref AND hmcc_event_cr.collection = ?)',
+            'params' => array('i', $collectionId),
+        );
+    }
+
+    /**
+     * Bounded SQL predicate excluding resources in hidden collections.
+     *
+     * @return array{sql:string,params:array}|null
+     */
+    private static function hiddenSearchCondition(): ?array
+    {
+        $collections = self::hiddenCollectionIds();
+        if (empty($collections)) {
+            return null;
+        }
+        return array(
+            'sql' => 'NOT EXISTS (SELECT 1 FROM collection_resource hmcc_hidden_cr WHERE hmcc_hidden_cr.resource = r.ref AND hmcc_hidden_cr.collection IN ('
+                . ps_param_insert(count($collections)) . '))',
+            'params' => ps_param_fill($collections, 'i'),
+        );
     }
 
     /**
@@ -644,24 +713,6 @@ class Library
         return array_values($ids);
     }
 
-    /**
-     * @return array<int,true>
-     */
-    private static function hiddenResourceRefSet(): array
-    {
-        $collections = self::hiddenCollectionIds();
-        if (empty($collections)) {
-            return array();
-        }
-        $rows = ps_query(
-            'SELECT DISTINCT resource FROM collection_resource WHERE collection IN ('
-                . ps_param_insert(count($collections)) . ')',
-            ps_param_fill($collections, 'i')
-        );
-        $refs = array_fill_keys(array_map('intval', array_column($rows, 'resource')), true);
-        return $refs;
-    }
-
     private static function isHiddenResource(int $ref): bool
     {
         $collections = self::hiddenCollectionIds();
@@ -690,9 +741,100 @@ class Library
         return $labels;
     }
 
+    /**
+     * Map taxonomy labels to nodes in the configured action field.
+     *
+     * A set node_ref is authoritative when it exists in the configured field;
+     * an invalid set node_ref leaves the label unavailable (no fallback).
+     * Unset node_ref falls back to an exact node-name lookup.
+     *
+     * @return array<string,int>
+     */
+    private static function actionNodeMap(int $field): array
+    {
+        if ($field <= 0 || !self::fieldExists($field)) {
+            return array();
+        }
+        $rows = ps_query('SELECT label, node_ref FROM hmcc_action_label', array());
+        $map = array();
+        foreach ($rows as $row) {
+            $label = (string) ($row['label'] ?? '');
+            if ($label === '') {
+                continue;
+            }
+            if ($row['node_ref'] !== null) {
+                $nodeRef = (int) $row['node_ref'];
+                if ($nodeRef <= 0) {
+                    continue;
+                }
+                $valid = (int) ps_value(
+                    'SELECT COUNT(*) AS value FROM node WHERE ref = ? AND resource_type_field = ?',
+                    array('i', $nodeRef, 'i', $field),
+                    0
+                );
+                if ($valid > 0) {
+                    $map[$label] = $nodeRef;
+                }
+            } else {
+                $nodeId = (int) get_node_id($label, $field);
+                if ($nodeId > 0) {
+                    $map[$label] = $nodeId;
+                }
+            }
+        }
+        return $map;
+    }
+
+    /**
+     * @return array<int,string>
+     */
+    private static function actionLabelsByNode(int $field): array
+    {
+        $byNode = array();
+        foreach (self::actionNodeMap($field) as $label => $nodeId) {
+            $byNode[$nodeId] = $label;
+        }
+        return $byNode;
+    }
+
+    private static function actionNamesForField(
+        array $resourceNodes,
+        int $field,
+        array $nodeNames,
+        array $labelByNode
+    ): array {
+        if ($field <= 0 || empty($resourceNodes[$field])) {
+            return array();
+        }
+        $names = array();
+        foreach ($resourceNodes[$field] as $nodeId) {
+            $nodeId = (int) $nodeId;
+            if (isset($labelByNode[$nodeId]) && $labelByNode[$nodeId] !== '') {
+                $names[$labelByNode[$nodeId]] = $labelByNode[$nodeId];
+            } elseif (isset($nodeNames[$nodeId]) && $nodeNames[$nodeId] !== '') {
+                $names[$nodeNames[$nodeId]] = $nodeNames[$nodeId];
+            }
+        }
+        $names = array_values($names);
+        sort($names, SORT_STRING);
+        return $names;
+    }
+
     private static function fieldExists(int $field): bool
     {
         return $field > 0 && is_array(get_resource_type_field($field));
+    }
+
+    private static function fieldType(int $field): ?int
+    {
+        if ($field <= 0) {
+            return null;
+        }
+        $info = get_resource_type_field($field);
+        if (!is_array($info) || !isset($info['type'])) {
+            return null;
+        }
+        return (int) $info['type'];
     }
 
     private static function isFixedListFieldType(int $type): bool
@@ -705,6 +847,76 @@ class Library
             FIELD_TYPE_RADIO_BUTTONS,
         );
         return in_array($type, $types, true);
+    }
+
+    private static function isTextFieldType(int $type): bool
+    {
+        $types = $GLOBALS['TEXT_FIELD_TYPES'] ?? array(
+            FIELD_TYPE_TEXT_BOX_SINGLE_LINE,
+            FIELD_TYPE_TEXT_BOX_MULTI_LINE,
+            FIELD_TYPE_TEXT_BOX_LARGE_MULTI_LINE,
+            FIELD_TYPE_TEXT_BOX_FORMATTED_AND_TINYMCE,
+        );
+        return in_array($type, $types, true);
+    }
+
+    /**
+     * Determine how the configured person field stores values.
+     *
+     * @return 'text'|'nodes'|null
+     */
+    private static function personFieldMode(int $field): ?string
+    {
+        $type = self::fieldType($field);
+        if ($type === null) {
+            return null;
+        }
+        if (self::isFixedListFieldType($type)) {
+            return 'nodes';
+        }
+        if (self::isTextFieldType($type)) {
+            return 'text';
+        }
+        return null;
+    }
+
+    /**
+     * @return list<string>
+     */
+    private static function peopleForResource(
+        int $field,
+        ?string $mode,
+        array $resourceNodes,
+        array $nodeNames,
+        array $fields
+    ): array {
+        if ($field <= 0) {
+            return array();
+        }
+        if ($mode === 'text') {
+            return self::splitPersonNames(self::fieldValue($fields, $field));
+        }
+        if ($mode === 'nodes') {
+            return self::namesForField($resourceNodes, $field, $nodeNames);
+        }
+        return array();
+    }
+
+    /**
+     * @return list<string>
+     */
+    private static function splitPersonNames(string $value): array
+    {
+        $names = array();
+        foreach (explode(',', $value) as $part) {
+            $name = trim($part);
+            if ($name !== '') {
+                $names[$name] = $name;
+            }
+        }
+        $names = array_values($names);
+        sort($names, SORT_STRING);
+        return $names;
     }
 
     /**
@@ -725,40 +937,70 @@ class Library
             }
         }
         $personField = self::configInt('hmcc_person_field', 0);
-        if (self::fieldExists($personField)) {
+        if (self::personFieldMode($personField) !== null) {
             $editable[] = 'people';
         }
         return $editable;
     }
 
-    private static function resolveActionNodes($values): array
+    /**
+     * @param array<string,int> $nodeMap
+     * @return list<int>
+     */
+    private static function resolveActionNodes($values, array $nodeMap): array
     {
         if (!is_array($values)) {
             Api::error('invalid_actions', 'Actions must be a list of labels', 400);
         }
         $labels = self::stringList($values, 'invalid_actions');
         $taxonomy = self::actionLabels();
+        $nodeIds = array();
         foreach ($labels as $label) {
             if (!isset($taxonomy[$label])) {
                 Api::error('unknown_action_label', "Unknown action label '$label'", 400);
             }
-        }
-        $field = self::configInt('hmcc_action_field', 0);
-        $nodeIds = array();
-        foreach ($labels as $label) {
-            $nodeId = (int) get_node_id($label, $field);
-            if ($nodeId <= 0) {
+            if (!isset($nodeMap[$label])) {
                 Api::error(
                     'action_label_unavailable',
                     "Action label '$label' is not available in the configured field",
                     400
                 );
             }
-            $nodeIds[$nodeId] = $nodeId;
+            $nodeIds[$nodeMap[$label]] = $nodeMap[$label];
         }
         return array_values($nodeIds);
     }
 
+    /**
+     * @return list<string>
+     */
+    private static function resolvePersonNames($values): array
+    {
+        if (!is_array($values)) {
+            Api::error('invalid_people', 'People must be a list of names', 400);
+        }
+        $names = array();
+        foreach ($values as $value) {
+            if (!is_string($value)) {
+                Api::error('invalid_people', 'People must be a list of names', 400);
+            }
+            $name = trim($value);
+            if ($name === '') {
+                Api::error('invalid_people', 'Person names must not be empty', 400);
+            }
+            if (str_contains($name, ',')) {
+                Api::error('invalid_people', 'Person names must not contain commas', 400);
+            }
+            $names[$name] = $name;
+        }
+        $names = array_values($names);
+        sort($names, SORT_STRING);
+        return $names;
+    }
+
+    /**
+     * @return list<int>
+     */
     private static function resolvePersonNodes($values): array
     {
         if (!is_array($values)) {
@@ -775,6 +1017,36 @@ class Library
             $nodeIds[$nodeId] = $nodeId;
         }
         return array_values($nodeIds);
+    }
+
+    /**
+     * Store comma-separated people names in a text field via core update_field.
+     *
+     * @param list<string> $names
+     */
+    private static function applyTextPeople(int $ref, int $field, array $names): void
+    {
+        $fieldData = get_resource_field_data_batch(array($ref), true, false);
+        $current = self::splitPersonNames(self::fieldValue($fieldData[$ref] ?? array(), $field));
+        $wanted = $names;
+        sort($current, SORT_STRING);
+        sort($wanted, SORT_STRING);
+        if ($current === $wanted) {
+            return;
+        }
+        if (empty($wanted)) {
+            $currentNodes = get_resource_nodes($ref, $field, false);
+            if (!empty($currentNodes)) {
+                $nodeIds = array_values(array_unique(array_map('intval', $currentNodes)));
+                delete_resource_nodes($ref, $nodeIds);
+            }
+            return;
+        }
+        $errors = array();
+        $saved = update_field($ref, $field, implode(', ', $wanted), $errors);
+        if (!$saved) {
+            Api::error('update_failed', self::firstError($errors, 'Could not update people'), 400);
+        }
     }
 
     /**
