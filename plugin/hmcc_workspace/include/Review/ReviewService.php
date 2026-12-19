@@ -392,6 +392,7 @@ class ReviewService
             $eventStatus = (string) ($event['status'] ?? '');
             $batchStatus = (string) ($batch['status'] ?? '');
             self::assertReviewStateOpen($eventStatus, $batchStatus, $isLead);
+            self::requirePrecondition($options);
             self::assertExpectedPreconditions($options, $item);
 
             $before = self::auditItemState($item);
@@ -483,6 +484,7 @@ class ReviewService
             $eventStatus = (string) ($event['status'] ?? '');
             $batchStatus = (string) ($batch['status'] ?? '');
             self::assertReviewStateOpen($eventStatus, $batchStatus, $isLead);
+            self::requirePrecondition($options);
             self::assertExpectedPreconditions($options, $item);
 
             $before = self::auditItemState($item);
@@ -838,6 +840,28 @@ class ReviewService
             Api::error($errorCode, $label . ' must be ' . $maxLength . ' characters or fewer', 400);
         }
         return $clean;
+    }
+
+    /**
+     * Require at least one optimistic precondition so a stale decision can
+     * never silently overwrite a newer decision (R7 lost-update protection).
+     */
+    private static function requirePrecondition(array $options): void
+    {
+        foreach (array('expected_updated_at', 'expected_review_state', 'expected_deferred') as $key) {
+            if (!array_key_exists($key, $options) || $options[$key] === null) {
+                continue;
+            }
+            if (is_string($options[$key]) && trim($options[$key]) === '') {
+                continue;
+            }
+            return;
+        }
+        Api::error(
+            'precondition_required',
+            'An expected item version (updated_at) or state is required; reload the item and retry',
+            400
+        );
     }
 
     private static function assertExpectedPreconditions(array $options, array $item): void

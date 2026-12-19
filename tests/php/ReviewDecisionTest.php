@@ -469,7 +469,7 @@ function test_reviewdecision()
         setup_user(get_user($viewerUser));
         hmcc_review_test_expect_error(
             static function () use ($a1Res, $viewerUser): void {
-                \Hmcc\Review\ReviewService::decide($a1Res, 'keep', $viewerUser);
+                hmcc_decision_decide($a1Res, 'keep', $viewerUser);
             },
             'viewer decide',
             403,
@@ -477,7 +477,7 @@ function test_reviewdecision()
         );
         hmcc_review_test_expect_error(
             static function () use ($a1Res, $viewerUser): void {
-                \Hmcc\Review\ReviewService::defer($a1Res, true, $viewerUser);
+                hmcc_decision_defer($a1Res, true, $viewerUser);
             },
             'viewer defer',
             403,
@@ -495,7 +495,7 @@ function test_reviewdecision()
         setup_user(get_user($reviewer2User));
         hmcc_review_test_expect_error(
             static function () use ($a1Res, $reviewer2User): void {
-                \Hmcc\Review\ReviewService::decide($a1Res, 'keep', $reviewer2User);
+                hmcc_decision_decide($a1Res, 'keep', $reviewer2User);
             },
             'unassigned reviewer decide',
             403,
@@ -503,7 +503,7 @@ function test_reviewdecision()
         );
         hmcc_review_test_expect_error(
             static function () use ($a1Res, $reviewer2User): void {
-                \Hmcc\Review\ReviewService::defer($a1Res, true, $reviewer2User);
+                hmcc_decision_defer($a1Res, true, $reviewer2User);
             },
             'unassigned reviewer defer',
             403,
@@ -521,7 +521,7 @@ function test_reviewdecision()
         setup_user(get_user($reviewerUser));
         hmcc_review_test_expect_error(
             static function () use ($reviewerUser): void {
-                \Hmcc\Review\ReviewService::decide(99999999, 'keep', $reviewerUser);
+                hmcc_decision_decide(99999999, 'keep', $reviewerUser);
             },
             'unknown resource decide',
             404,
@@ -529,7 +529,7 @@ function test_reviewdecision()
         );
         hmcc_review_test_expect_error(
             static function () use ($reviewerUser): void {
-                \Hmcc\Review\ReviewService::defer(99999999, true, $reviewerUser);
+                hmcc_decision_defer(99999999, true, $reviewerUser);
             },
             'unknown resource defer',
             404,
@@ -545,7 +545,7 @@ function test_reviewdecision()
         );
         hmcc_review_test_expect_error(
             static function () use ($a1Res, $reviewerUser): void {
-                \Hmcc\Review\ReviewService::decide($a1Res, 'approve', $reviewerUser);
+                hmcc_decision_decide($a1Res, 'approve', $reviewerUser);
             },
             'invalid decision value',
             400,
@@ -553,7 +553,7 @@ function test_reviewdecision()
         );
         hmcc_review_test_expect_error(
             static function () use ($a1Res, $reviewerUser): void {
-                \Hmcc\Review\ReviewService::decide($a1Res, 'keep', $reviewerUser, str_repeat('x', 256));
+                hmcc_decision_decide($a1Res, 'keep', $reviewerUser, str_repeat('x', 256));
             },
             'overlong decision note',
             400,
@@ -561,11 +561,35 @@ function test_reviewdecision()
         );
         hmcc_review_test_expect_error(
             static function () use ($a1Res, $reviewerUser): void {
-                \Hmcc\Review\ReviewService::decide($a1Res, 'reject', $reviewerUser, null, 'not-allowed');
+                hmcc_decision_decide($a1Res, 'reject', $reviewerUser, null, 'not-allowed');
             },
             'invalid decision reason',
             400,
             'invalid_reason'
+        );
+        hmcc_review_test_expect_error(
+            static function () use ($a1Res, $reviewerUser): void {
+                \Hmcc\Review\ReviewService::decide($a1Res, 'keep', $reviewerUser);
+            },
+            'decide missing precondition',
+            400,
+            'precondition_required'
+        );
+        hmcc_review_test_expect_error(
+            static function () use ($a1Res, $reviewerUser): void {
+                \Hmcc\Review\ReviewService::decide($a1Res, 'keep', $reviewerUser, null, null, array('expected_updated_at' => ''));
+            },
+            'decide empty precondition',
+            400,
+            'precondition_required'
+        );
+        hmcc_review_test_expect_error(
+            static function () use ($a1Res, $reviewerUser): void {
+                \Hmcc\Review\ReviewService::defer($a1Res, true, $reviewerUser);
+            },
+            'defer missing precondition',
+            400,
+            'precondition_required'
         );
         test_assert(
             (string) ps_value('SELECT review_state AS `value` FROM hmcc_item WHERE id = ?', array('i', $a1Id), '') === 'pending'
@@ -576,7 +600,7 @@ function test_reviewdecision()
         // ------------------------------------------------------------------
         // 5. Decisions, audit, defer/undo, resource preservation.
         // ------------------------------------------------------------------
-        $keepA1 = \Hmcc\Review\ReviewService::decide($a1Res, 'keep', $reviewerUser, 'best shot', 'other');
+        $keepA1 = hmcc_decision_decide($a1Res, 'keep', $reviewerUser, 'best shot', 'other');
         $a1Db = ps_query('SELECT * FROM hmcc_item WHERE id = ?', array('i', $a1Id))[0] ?? array();
         test_assert(
             ($keepA1['id'] ?? 0) === $a1Id
@@ -630,7 +654,7 @@ function test_reviewdecision()
             'upload retry after a decision must return the same item with its decision intact and create no duplicates'
         );
 
-        $rejectA2 = \Hmcc\Review\ReviewService::decide($a2Res, 'reject', $reviewerUser, null, 'blurry');
+        $rejectA2 = hmcc_decision_decide($a2Res, 'reject', $reviewerUser, null, 'blurry');
         test_assert(
             ($rejectA2['review_state'] ?? '') === 'reject'
                 && ($rejectA2['decision_note'] ?? '') === 'blurry'
@@ -677,8 +701,8 @@ function test_reviewdecision()
         );
 
         // Undo pending before completion, then defer bookmark semantics.
-        \Hmcc\Review\ReviewService::decide($a3Res, 'keep', $reviewerUser);
-        $undoA3 = \Hmcc\Review\ReviewService::decide($a3Res, 'pending', $reviewerUser);
+        hmcc_decision_decide($a3Res, 'keep', $reviewerUser);
+        $undoA3 = hmcc_decision_decide($a3Res, 'pending', $reviewerUser);
         test_assert(
             ($undoA3['review_state'] ?? '') === 'pending'
                 && array_key_exists('decision_note', $undoA3) && $undoA3['decision_note'] === null
@@ -686,7 +710,7 @@ function test_reviewdecision()
                 && ($undoA3['decided_at'] ?? null) !== null,
             'undo to pending should reset review_state and note before completion, got ' . var_export($undoA3, true)
         );
-        $deferA3 = \Hmcc\Review\ReviewService::defer($a3Res, true, $reviewerUser);
+        $deferA3 = hmcc_decision_defer($a3Res, true, $reviewerUser);
         test_assert(
             (int) ($deferA3['deferred'] ?? -1) === 1
                 && ($deferA3['review_state'] ?? '') === 'pending',
@@ -708,7 +732,7 @@ function test_reviewdecision()
                 'item.defer audit before/after mismatch: ' . var_export($d, true)
             );
         }
-        $keepDeferredA3 = \Hmcc\Review\ReviewService::decide($a3Res, 'keep', $reviewerUser);
+        $keepDeferredA3 = hmcc_decision_decide($a3Res, 'keep', $reviewerUser);
         test_assert(
             ($keepDeferredA3['review_state'] ?? '') === 'keep'
                 && (int) ($keepDeferredA3['deferred'] ?? -1) === 1,
@@ -740,7 +764,7 @@ function test_reviewdecision()
                 ) === 0,
             'failed completion must not change batch status or write batch.complete audit'
         );
-        $undeferA3 = \Hmcc\Review\ReviewService::defer($a3Res, false, $reviewerUser);
+        $undeferA3 = hmcc_decision_defer($a3Res, false, $reviewerUser);
         test_assert(
             (int) ($undeferA3['deferred'] ?? -1) === 0
                 && ($undeferA3['review_state'] ?? '') === 'keep',
@@ -760,7 +784,7 @@ function test_reviewdecision()
         // ------------------------------------------------------------------
         $a2Fresh = ps_query('SELECT review_state, updated_at FROM hmcc_item WHERE id = ?', array('i', $a2Id))[0] ?? array();
         $a2OldToken = (string) ($a2Fresh['updated_at'] ?? '');
-        $a2KeepOpt = \Hmcc\Review\ReviewService::decide(
+        $a2KeepOpt = hmcc_decision_decide(
             $a2Res,
             'keep',
             $reviewerUser,
@@ -782,7 +806,7 @@ function test_reviewdecision()
         );
         hmcc_review_test_expect_error(
             static function () use ($a2Res, $reviewerUser, $a2OldToken): void {
-                \Hmcc\Review\ReviewService::decide(
+                hmcc_decision_decide(
                     $a2Res,
                     'reject',
                     $reviewerUser,
@@ -797,7 +821,7 @@ function test_reviewdecision()
         );
         hmcc_review_test_expect_error(
             static function () use ($a2Res, $reviewerUser): void {
-                \Hmcc\Review\ReviewService::decide(
+                hmcc_decision_decide(
                     $a2Res,
                     'reject',
                     $reviewerUser,
@@ -821,7 +845,7 @@ function test_reviewdecision()
         );
         // Restore A2 to reject using fresh token/state.
         $a2Now = ps_query('SELECT review_state, updated_at FROM hmcc_item WHERE id = ?', array('i', $a2Id))[0] ?? array();
-        $a2RejectFinal = \Hmcc\Review\ReviewService::decide(
+        $a2RejectFinal = hmcc_decision_decide(
             $a2Res,
             'reject',
             $reviewerUser,
@@ -841,13 +865,13 @@ function test_reviewdecision()
         $a3Token = (string) ps_value('SELECT updated_at AS `value` FROM hmcc_item WHERE id = ?', array('i', $a3Id), '');
         hmcc_review_test_expect_error(
             static function () use ($a3Res, $reviewerUser): void {
-                \Hmcc\Review\ReviewService::defer($a3Res, true, $reviewerUser, array('expected_deferred' => true));
+                hmcc_decision_defer($a3Res, true, $reviewerUser, array('expected_deferred' => true));
             },
             'defer stale expected_deferred conflict',
             409,
             'conflict'
         );
-        $deferOpt = \Hmcc\Review\ReviewService::defer(
+        $deferOpt = hmcc_decision_defer(
             $a3Res,
             true,
             $reviewerUser,
@@ -860,13 +884,13 @@ function test_reviewdecision()
         );
         hmcc_review_test_expect_error(
             static function () use ($a3Res, $reviewerUser, $a3Token): void {
-                \Hmcc\Review\ReviewService::defer($a3Res, false, $reviewerUser, array('expected_updated_at' => $a3Token));
+                hmcc_decision_defer($a3Res, false, $reviewerUser, array('expected_updated_at' => $a3Token));
             },
             'defer stale expected_updated_at conflict',
             409,
             'conflict'
         );
-        $undeferOpt = \Hmcc\Review\ReviewService::defer(
+        $undeferOpt = hmcc_decision_defer(
             $a3Res,
             false,
             $reviewerUser,
@@ -878,8 +902,8 @@ function test_reviewdecision()
         // 7. Lead decisions/completion on batch B; completed/locked states.
         // ------------------------------------------------------------------
         setup_user(get_user($leadUser));
-        $leadKeepB1 = \Hmcc\Review\ReviewService::decide($b1Res, 'keep', $leadUser);
-        $leadKeepB2 = \Hmcc\Review\ReviewService::decide($b2Res, 'keep', $leadUser);
+        $leadKeepB1 = hmcc_decision_decide($b1Res, 'keep', $leadUser);
+        $leadKeepB2 = hmcc_decision_decide($b2Res, 'keep', $leadUser);
         test_assert(
             ($leadKeepB1['review_state'] ?? '') === 'keep'
                 && (int) ($leadKeepB1['decided_by'] ?? 0) === $leadUser
@@ -911,7 +935,7 @@ function test_reviewdecision()
         setup_user(get_user($reviewer2User));
         hmcc_review_test_expect_error(
             static function () use ($b1Res, $reviewer2User): void {
-                \Hmcc\Review\ReviewService::decide($b1Res, 'reject', $reviewer2User);
+                hmcc_decision_decide($b1Res, 'reject', $reviewer2User);
             },
             'decide after batch reviewed',
             409,
@@ -919,7 +943,7 @@ function test_reviewdecision()
         );
         hmcc_review_test_expect_error(
             static function () use ($b1Res, $reviewer2User): void {
-                \Hmcc\Review\ReviewService::defer($b1Res, true, $reviewer2User);
+                hmcc_decision_defer($b1Res, true, $reviewer2User);
             },
             'defer after batch reviewed',
             409,
@@ -939,7 +963,7 @@ function test_reviewdecision()
         ps_query("UPDATE hmcc_batch SET status = 'void', updated_at = NOW() WHERE id = ?", array('i', $batch2Id));
         hmcc_review_test_expect_error(
             static function () use ($lockRes, $leadUser): void {
-                \Hmcc\Review\ReviewService::decide($lockRes, 'keep', $leadUser);
+                hmcc_decision_decide($lockRes, 'keep', $leadUser);
             },
             'decide in void batch',
             409,
@@ -947,7 +971,7 @@ function test_reviewdecision()
         );
         hmcc_review_test_expect_error(
             static function () use ($lockRes, $leadUser): void {
-                \Hmcc\Review\ReviewService::defer($lockRes, true, $leadUser);
+                hmcc_decision_defer($lockRes, true, $leadUser);
             },
             'defer in void batch',
             409,
@@ -965,7 +989,7 @@ function test_reviewdecision()
         ps_query("UPDATE hmcc_event SET status = 'finalized', updated_at = NOW() WHERE id = ?", array('i', $event2Id));
         hmcc_review_test_expect_error(
             static function () use ($lockRes, $leadUser): void {
-                \Hmcc\Review\ReviewService::decide($lockRes, 'keep', $leadUser);
+                hmcc_decision_decide($lockRes, 'keep', $leadUser);
             },
             'decide in finalized event',
             409,
@@ -973,7 +997,7 @@ function test_reviewdecision()
         );
         hmcc_review_test_expect_error(
             static function () use ($lockRes, $leadUser): void {
-                \Hmcc\Review\ReviewService::defer($lockRes, true, $leadUser);
+                hmcc_decision_defer($lockRes, true, $leadUser);
             },
             'defer in finalized event',
             409,
@@ -990,7 +1014,7 @@ function test_reviewdecision()
         ps_query("UPDATE hmcc_event SET status = 'cancelled', updated_at = NOW() WHERE id = ?", array('i', $event2Id));
         hmcc_review_test_expect_error(
             static function () use ($lockRes, $leadUser): void {
-                \Hmcc\Review\ReviewService::decide($lockRes, 'keep', $leadUser);
+                hmcc_decision_decide($lockRes, 'keep', $leadUser);
             },
             'decide in cancelled event',
             409,
@@ -998,7 +1022,7 @@ function test_reviewdecision()
         );
         hmcc_review_test_expect_error(
             static function () use ($lockRes, $leadUser): void {
-                \Hmcc\Review\ReviewService::defer($lockRes, true, $leadUser);
+                hmcc_decision_defer($lockRes, true, $leadUser);
             },
             'defer in cancelled event',
             409,
@@ -1088,13 +1112,40 @@ function test_reviewdecision()
             'API invalid decision should return 400 validation envelope, got ' . var_export($apiInvalidDecision, true)
         );
 
+        $apiDecideNoPre = \Hmcc\Api::handle('review.items.decide', array(
+            'csrf_token' => $csrf,
+            'resource_id' => $a1Res,
+            'decision' => 'keep',
+        ));
+        $apiDeferNoPre = \Hmcc\Api::handle('review.items.defer', array(
+            'csrf_token' => $csrf,
+            'resource_id' => $a1Res,
+            'deferred' => true,
+        ));
+        test_assert(
+            ($apiDecideNoPre['ok'] ?? null) === false
+                && ($apiDecideNoPre['status'] ?? null) === 400
+                && ($apiDecideNoPre['error']['code'] ?? '') === 'precondition_required'
+                && ($apiDeferNoPre['ok'] ?? null) === false
+                && ($apiDeferNoPre['status'] ?? null) === 400
+                && ($apiDeferNoPre['error']['code'] ?? '') === 'precondition_required',
+            'API missing precondition should return 400 precondition_required, got decide='
+                . var_export($apiDecideNoPre, true) . ' defer=' . var_export($apiDeferNoPre, true)
+        );
+
         // Nested `input` payload is accepted for decisions.
+        $a3TokenForApi = (string) ps_value(
+            'SELECT updated_at AS `value` FROM hmcc_item WHERE id = ?',
+            array('i', $a3Id),
+            ''
+        );
         $apiDecide = \Hmcc\Api::handle('review.items.decide', array(
             'csrf_token' => $csrf,
             'input' => array(
                 'resource_id' => $a3Res,
                 'decision' => 'keep',
                 'note' => 'api note',
+                'expected_updated_at' => $a3TokenForApi,
             ),
         ));
         test_assert(
@@ -1142,15 +1193,27 @@ function test_reviewdecision()
             'API stale expected state should return 409 conflict, got ' . var_export($apiStale, true)
         );
 
+        $a3TokenForDeferOn = (string) ps_value(
+            'SELECT updated_at AS `value` FROM hmcc_item WHERE id = ?',
+            array('i', $a3Id),
+            ''
+        );
         $apiDeferOn = \Hmcc\Api::handle('review.items.defer', array(
             'csrf_token' => $csrf,
             'resource_id' => $a3Res,
             'deferred' => true,
+            'expected_updated_at' => $a3TokenForDeferOn,
         ));
+        $a3TokenForDeferOff = (string) ps_value(
+            'SELECT updated_at AS `value` FROM hmcc_item WHERE id = ?',
+            array('i', $a3Id),
+            ''
+        );
         $apiDeferOff = \Hmcc\Api::handle('review.items.defer', array(
             'csrf_token' => $csrf,
             'resource_id' => $a3Res,
             'deferred' => false,
+            'expected_updated_at' => $a3TokenForDeferOff,
         ));
         test_assert(
             ($apiDeferOn['ok'] ?? null) === true
@@ -1235,7 +1298,7 @@ function test_reviewdecision()
         );
         hmcc_review_test_expect_error(
             static function () use ($a3Res, $reviewerUser): void {
-                \Hmcc\Review\ReviewService::decide($a3Res, 'reject', $reviewerUser);
+                hmcc_decision_decide($a3Res, 'reject', $reviewerUser);
             },
             'post-completion decide locked',
             409,
@@ -1243,7 +1306,7 @@ function test_reviewdecision()
         );
         hmcc_review_test_expect_error(
             static function () use ($a3Res, $reviewerUser): void {
-                \Hmcc\Review\ReviewService::defer($a3Res, true, $reviewerUser);
+                hmcc_decision_defer($a3Res, true, $reviewerUser);
             },
             'post-completion defer locked',
             409,
@@ -1275,7 +1338,140 @@ function test_reviewdecision()
             ($apiCompleteAgain['ok'] ?? null) === false && ($apiCompleteAgain['status'] ?? null) === 409,
             'API repeat completion should return 409'
         );
+
+        // ------------------------------------------------------------------
+        // 9. Upload admission vs completeBatch/closeBatch interleaving.
+        // ------------------------------------------------------------------
+        setup_user(get_user($reviewerUser));
+        $raceBatch = \Hmcc\Review\Events::createBatch($eventId, 'Race Card', $reviewerUser, 0);
+        $raceBatchId = (int) ($raceBatch['id'] ?? 0);
+        test_assert($raceBatchId > 0, 'race test batch should be created');
+        $raceItem = \Hmcc\Review\Uploader::acceptFile($raceBatchId, $reviewerUser, $jpegPath, 'Race 001.jpg', $jpegSize);
+        $fixtures['resources'][] = (int) ($raceItem['resource_id'] ?? 0);
+        $raceItemId = (int) ($raceItem['id'] ?? 0);
+        $raceRes = (int) ($raceItem['resource_id'] ?? 0);
+        $raceKeep = hmcc_decision_decide($raceRes, 'keep', $reviewerUser);
+        test_assert(
+            $raceItemId > 0 && ($raceKeep['review_state'] ?? '') === 'keep',
+            'race batch initial item should be uploaded and kept'
+        );
+
+        $statusRows = ps_query("SHOW TABLE STATUS LIKE 'resource'", array());
+        $raceNextResourceId = (int) ($statusRows[0]['Auto_increment'] ?? 0);
+        if ($raceNextResourceId > 0) {
+            $fixtures['resources'][] = $raceNextResourceId;
+        }
+        $raceCountsBefore = array(
+            'resource' => (int) ps_value('SELECT COUNT(*) AS `value` FROM resource', array(), 0),
+            'item' => (int) ps_value('SELECT COUNT(*) AS `value` FROM hmcc_item', array(), 0),
+            'job' => (int) ps_value('SELECT COUNT(*) AS `value` FROM hmcc_job', array(), 0),
+            'upload_audit' => (int) ps_value(
+                "SELECT COUNT(*) AS `value` FROM hmcc_audit WHERE action = 'item.upload' AND event_id = ?",
+                array('i', $eventId),
+                0
+            ),
+        );
+        \Hmcc\Review\Uploader::setBeforeAdmissionHook(
+            static function () use ($raceBatchId, $leadUser, $reviewerUser): void {
+                setup_user(get_user($leadUser));
+                \Hmcc\Review\ReviewService::completeBatch($raceBatchId, $leadUser);
+                setup_user(get_user($reviewerUser));
+            }
+        );
+        $raceError = hmcc_review_test_expect_api_error(
+            static function () use ($raceBatchId, $reviewerUser, $jpegPath, $jpegSize): void {
+                \Hmcc\Review\Uploader::acceptFile($raceBatchId, $reviewerUser, $jpegPath, 'Race 002.jpg', $jpegSize);
+            },
+            'upload racing with completeBatch'
+        );
+        \Hmcc\Review\Uploader::setBeforeAdmissionHook(null);
+        test_assert(
+            $raceError instanceof \Hmcc\ApiException
+                && $raceError->status === 409
+                && $raceError->errorCode === 'batch_closed',
+            'upload that lost the race to completeBatch should abort 409 batch_closed, got '
+                . ($raceError ? $raceError->status . ' ' . $raceError->errorCode . ' ' . $raceError->getMessage() : 'none')
+        );
+        $raceBatchDb = ps_query('SELECT * FROM hmcc_batch WHERE id = ?', array('i', $raceBatchId))[0] ?? array();
+        $raceItems = ps_query('SELECT * FROM hmcc_item WHERE batch_id = ? ORDER BY id', array('i', $raceBatchId));
+        $racePending = (int) ps_value(
+            "SELECT COUNT(*) AS `value` FROM hmcc_item WHERE batch_id = ? AND (review_state = 'pending' OR deferred = 1)",
+            array('i', $raceBatchId),
+            0
+        );
+        $GLOBALS['get_resource_data_cache'] = array();
+        $GLOBALS['resource_access_cache'] = array();
+        test_assert(
+            ($raceBatchDb['status'] ?? '') === 'reviewed'
+                && (int) ($raceBatchDb['reviewed_by'] ?? 0) === $leadUser
+                && count($raceItems) === 1
+                && (int) ($raceItems[0]['id'] ?? 0) === $raceItemId
+                && ($raceItems[0]['original_filename'] ?? '') === 'Race 001.jpg'
+                && ($raceItems[0]['review_state'] ?? '') === 'keep'
+                && $racePending === 0,
+            'reviewed race batch must never end with a pending/deferred item, got items=' . var_export($raceItems, true)
+        );
+        test_assert(
+            get_resource_data($raceNextResourceId, true) === false
+                && (int) ps_value('SELECT COUNT(*) AS `value` FROM hmcc_item WHERE batch_id = ? AND original_filename = ?', array('i', $raceBatchId, 's', 'Race 002.jpg'), 0) === 0
+                && (int) ps_value('SELECT COUNT(*) AS `value` FROM hmcc_job WHERE dedupe_key = ?', array('s', 'analyze_item:' . $raceNextResourceId), 0) === 0
+                && (int) ps_value('SELECT COUNT(*) AS `value` FROM resource', array(), 0) === $raceCountsBefore['resource']
+                && (int) ps_value('SELECT COUNT(*) AS `value` FROM hmcc_item', array(), 0) === $raceCountsBefore['item']
+                && (int) ps_value('SELECT COUNT(*) AS `value` FROM hmcc_job', array(), 0) === $raceCountsBefore['job']
+                && (int) ps_value("SELECT COUNT(*) AS `value` FROM hmcc_audit WHERE action = 'item.upload' AND event_id = ?", array('i', $eventId), 0) === $raceCountsBefore['upload_audit'],
+            'aborted race upload must clean its staging resource and leave no item/job/upload-audit rows'
+        );
+
+        $closeRaceBatch = \Hmcc\Review\Events::createBatch($eventId, 'Close Race Card', $reviewerUser, 0);
+        $closeRaceBatchId = (int) ($closeRaceBatch['id'] ?? 0);
+        test_assert($closeRaceBatchId > 0, 'close-race batch should be created');
+        $statusRows = ps_query("SHOW TABLE STATUS LIKE 'resource'", array());
+        $closeRaceNextResourceId = (int) ($statusRows[0]['Auto_increment'] ?? 0);
+        if ($closeRaceNextResourceId > 0) {
+            $fixtures['resources'][] = $closeRaceNextResourceId;
+        }
+        $closeRaceCountsBefore = array(
+            'resource' => (int) ps_value('SELECT COUNT(*) AS `value` FROM resource', array(), 0),
+            'item' => (int) ps_value('SELECT COUNT(*) AS `value` FROM hmcc_item', array(), 0),
+            'job' => (int) ps_value('SELECT COUNT(*) AS `value` FROM hmcc_job', array(), 0),
+        );
+        \Hmcc\Review\Uploader::setBeforeAdmissionHook(
+            static function () use ($closeRaceBatchId, $reviewerUser): void {
+                \Hmcc\Review\Uploader::closeBatch($closeRaceBatchId, $reviewerUser);
+            }
+        );
+        $closeRaceError = hmcc_review_test_expect_api_error(
+            static function () use ($closeRaceBatchId, $reviewerUser, $jpegPath, $jpegSize): void {
+                \Hmcc\Review\Uploader::acceptFile($closeRaceBatchId, $reviewerUser, $jpegPath, 'Close Race 001.jpg', $jpegSize);
+            },
+            'upload racing with closeBatch'
+        );
+        \Hmcc\Review\Uploader::setBeforeAdmissionHook(null);
+        test_assert(
+            $closeRaceError instanceof \Hmcc\ApiException
+                && $closeRaceError->status === 409
+                && $closeRaceError->errorCode === 'batch_closed',
+            'upload that lost the race to closeBatch should abort 409 batch_closed, got '
+                . ($closeRaceError ? $closeRaceError->status . ' ' . $closeRaceError->errorCode . ' ' . $closeRaceError->getMessage() : 'none')
+        );
+        $closeRaceDb = ps_query('SELECT * FROM hmcc_batch WHERE id = ?', array('i', $closeRaceBatchId))[0] ?? array();
+        $GLOBALS['get_resource_data_cache'] = array();
+        $GLOBALS['resource_access_cache'] = array();
+        test_assert(
+            ($closeRaceDb['status'] ?? '') === 'analyzing'
+                && ($closeRaceDb['upload_closed_at'] ?? null) !== null
+                && (int) ps_value('SELECT COUNT(*) AS `value` FROM hmcc_item WHERE batch_id = ?', array('i', $closeRaceBatchId), 0) === 0
+                && get_resource_data($closeRaceNextResourceId, true) === false
+                && (int) ps_value('SELECT COUNT(*) AS `value` FROM hmcc_job WHERE dedupe_key = ?', array('s', 'analyze_item:' . $closeRaceNextResourceId), 0) === 0
+                && (int) ps_value('SELECT COUNT(*) AS `value` FROM resource', array(), 0) === $closeRaceCountsBefore['resource']
+                && (int) ps_value('SELECT COUNT(*) AS `value` FROM hmcc_item', array(), 0) === $closeRaceCountsBefore['item']
+                && (int) ps_value('SELECT COUNT(*) AS `value` FROM hmcc_job', array(), 0) === $closeRaceCountsBefore['job'],
+            'aborted close-race upload must leave the batch closed with no item/resource/job rows'
+        );
     } finally {
+        if (class_exists('Hmcc\\Review\\Uploader')) {
+            \Hmcc\Review\Uploader::setBeforeAdmissionHook(null);
+        }
         // Remove duplicate-run rows created for this test event only.
         if ($eventId > 0) {
             try {
@@ -1304,4 +1500,37 @@ function test_reviewdecision()
         }
         hmcc_review_test_cleanup($fixtures, $configSnapshot);
     }
+}
+
+function hmcc_decision_current_item_state(int $resourceId): array
+{
+    $rows = ps_query(
+        'SELECT review_state, deferred, updated_at FROM hmcc_item WHERE resource_id = ? LIMIT 1',
+        array('i', $resourceId)
+    );
+    return $rows[0] ?? array();
+}
+
+function hmcc_decision_decide(
+    int $resourceId,
+    string $decision,
+    int $userId,
+    ?string $note = null,
+    ?string $reason = null,
+    ?array $options = null
+): array {
+    if ($options === null) {
+        $state = hmcc_decision_current_item_state($resourceId);
+        $options = array('expected_updated_at' => (string) ($state['updated_at'] ?? ''));
+    }
+    return \Hmcc\Review\ReviewService::decide($resourceId, $decision, $userId, $note, $reason, $options);
+}
+
+function hmcc_decision_defer(int $resourceId, bool $deferred, int $userId, ?array $options = null): array
+{
+    if ($options === null) {
+        $state = hmcc_decision_current_item_state($resourceId);
+        $options = array('expected_updated_at' => (string) ($state['updated_at'] ?? ''));
+    }
+    return \Hmcc\Review\ReviewService::defer($resourceId, $deferred, $userId, $options);
 }

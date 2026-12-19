@@ -36,6 +36,9 @@ class Uploader
     private static bool $internalUpload = false;
     private static bool $internalDelete = false;
 
+    /** @var callable|null Test-only hook run after slow staging and before final admission. */
+    private static $beforeAdmissionHook = null;
+
     public static function isInternalUpload(): bool
     {
         return self::$internalUpload;
@@ -44,6 +47,16 @@ class Uploader
     public static function isInternalDelete(): bool
     {
         return self::$internalDelete;
+    }
+
+    /**
+     * Test-only hook (pass null to clear). Lets tests interleave batch
+     * completion/closure after the slow upload work but before the final
+     * locked admission transaction.
+     */
+    public static function setBeforeAdmissionHook(?callable $hook): void
+    {
+        self::$beforeAdmissionHook = $hook;
     }
 
     /**
@@ -205,26 +218,26 @@ class Uploader
                     }
                 }
 
+                if (self::$beforeAdmissionHook !== null) {
+                    $hook = self::$beforeAdmissionHook;
+                    $hook();
+                }
+
+                // Final admission is one transaction with the item/job/audit
+                // inserts, serialized against completeBatch/closeBatch on the
+                // event -> batch row locks so a reviewed/closed batch can never
+                // gain a new pending item.
                 $GLOBALS['use_error_exception'] = true;
                 try {
-                    ps_query(
-                        'INSERT INTO hmcc_item
-                            (resource_id, event_id, batch_id, original_filename, file_sha256, file_size, mime,
-                             analysis_state, review_state, deferred, uploaded_by, created_at, updated_at)
-                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())',
-                        array(
-                            'i', $resourceId,
-                            'i', $eventId,
-                            'i', $batchId,
-                            's', $safeName,
-                            's', $sha256,
-                            'i', $fileSize,
-                            's', mb_substr($mime, 0, 100, 'UTF-8'),
-                            's', 'pending',
-                            's', 'pending',
-                            'i', 0,
-                            'i', $uploaderId,
-                        )
+                    $itemId = self::admitItem(
+                        $batchId,
+                        $eventId,
+                        $uploaderId,
+                        $resourceId,
+                        $safeName,
+                        $sha256,
+                        $fileSize,
+                        $mime
                     );
                 } catch (\Throwable $insertError) {
                     if (self::isDuplicateKeyError($insertError)) {
@@ -241,41 +254,6 @@ class Uploader
                     }
                     throw $insertError;
                 }
-                $itemId = (int) sql_insert_id();
-                if ($itemId <= 0) {
-                    throw new \RuntimeException('Could not create hmcc_item');
-                }
-
-                $payload = array(
-                    'item_id' => $itemId,
-                    'resource_id' => $resourceId,
-                    'event_id' => $eventId,
-                    'batch_id' => $batchId,
-                );
-                ps_query(
-                    'INSERT INTO hmcc_job
-                        (type, payload_json, dedupe_key, status, priority, attempts, max_attempts,
-                         available_at, created_at, updated_at)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, NOW(), NOW(), NOW())',
-                    array(
-                        's', 'analyze_item',
-                        's', json_encode($payload, JSON_UNESCAPED_SLASHES),
-                        's', 'analyze_item:' . $resourceId,
-                        's', 'queued',
-                        'i', 50,
-                        'i', 0,
-                        'i', 3,
-                    )
-                );
-
-                Events::audit($uploaderId, 'item.upload', 'item', $itemId, $eventId, array(
-                    'resource_id' => $resourceId,
-                    'batch_id' => $batchId,
-                    'original_filename' => $safeName,
-                    'file_size' => $fileSize,
-                    'mime' => $mime,
-                    'file_sha256' => $sha256,
-                ));
 
                 $GLOBALS['get_resource_data_cache'] = array();
                 $GLOBALS['resource_access_cache'] = array();
@@ -345,6 +323,169 @@ class Uploader
         }
     }
 
+    /**
+     * Atomically re-check batch/event admission under row locks and insert the
+     * hmcc_item + queued analyze_item job + upload audit. Serializes with
+     * completeBatch/closeBatch so a reviewed/closed batch cannot gain items.
+     */
+    private static function admitItem(
+        int $batchId,
+        int $eventId,
+        int $uploaderId,
+        int $resourceId,
+        string $safeName,
+        string $sha256,
+        int $fileSize,
+        string $mime
+    ): int {
+        return self::runInTransaction(function () use (
+            $batchId,
+            $eventId,
+            $uploaderId,
+            $resourceId,
+            $safeName,
+            $sha256,
+            $fileSize,
+            $mime
+        ): int {
+            $eventRows = ps_query('SELECT * FROM hmcc_event WHERE id = ? FOR UPDATE', array('i', $eventId));
+            if (count($eventRows) === 0) {
+                Api::error('event_not_open', 'This event is not open for uploads', 409);
+            }
+            $event = $eventRows[0];
+            $batchRows = ps_query('SELECT * FROM hmcc_batch WHERE id = ? FOR UPDATE', array('i', $batchId));
+            if (count($batchRows) === 0) {
+                Api::error('not_found', 'Batch not found', 404);
+            }
+            $batch = $batchRows[0];
+            if ((int) $batch['event_id'] !== (int) $event['id']) {
+                Api::error('not_found', 'Batch not found', 404);
+            }
+            self::assertBatchAccess($batch, $uploaderId);
+            if (($batch['upload_closed_at'] ?? null) !== null || (string) ($batch['status'] ?? '') !== 'uploading') {
+                Api::error('batch_closed', 'This batch is closed and no longer accepts uploads', 409);
+            }
+            $eventStatus = (string) ($event['status'] ?? '');
+            if (!in_array($eventStatus, array('collecting', 'reviewing'), true)) {
+                Api::error('event_not_open', 'This event is not open for uploads', 409);
+            }
+
+            ps_query(
+                'INSERT INTO hmcc_item
+                    (resource_id, event_id, batch_id, original_filename, file_sha256, file_size, mime,
+                     analysis_state, review_state, deferred, uploaded_by, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())',
+                array(
+                    'i', $resourceId,
+                    'i', $eventId,
+                    'i', $batchId,
+                    's', $safeName,
+                    's', $sha256,
+                    'i', $fileSize,
+                    's', mb_substr($mime, 0, 100, 'UTF-8'),
+                    's', 'pending',
+                    's', 'pending',
+                    'i', 0,
+                    'i', $uploaderId,
+                )
+            );
+            $itemId = (int) sql_insert_id();
+            if ($itemId <= 0) {
+                throw new \RuntimeException('Could not create hmcc_item');
+            }
+
+            $payload = array(
+                'item_id' => $itemId,
+                'resource_id' => $resourceId,
+                'event_id' => $eventId,
+                'batch_id' => $batchId,
+            );
+            ps_query(
+                'INSERT INTO hmcc_job
+                    (type, payload_json, dedupe_key, status, priority, attempts, max_attempts,
+                     available_at, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, NOW(), NOW(), NOW())',
+                array(
+                    's', 'analyze_item',
+                    's', json_encode($payload, JSON_UNESCAPED_SLASHES),
+                    's', 'analyze_item:' . $resourceId,
+                    's', 'queued',
+                    'i', 50,
+                    'i', 0,
+                    'i', 3,
+                )
+            );
+
+            Events::audit($uploaderId, 'item.upload', 'item', $itemId, $eventId, array(
+                'resource_id' => $resourceId,
+                'batch_id' => $batchId,
+                'original_filename' => $safeName,
+                'file_size' => $fileSize,
+                'mime' => $mime,
+                'file_sha256' => $sha256,
+            ));
+
+            return $itemId;
+        });
+    }
+
+    /**
+     * Run $callback in a DB transaction, consistent with ReviewService locks.
+     *
+     * @template T
+     * @param callable():T $callback
+     * @return T
+     */
+    private static function runInTransaction(callable $callback)
+    {
+        $useCoreTransactions = !empty($GLOBALS['use_db_transaction']) && function_exists('db_begin_transaction');
+        $previousFlag = $GLOBALS['sql_transaction_in_progress'] ?? null;
+        $previousUseError = $GLOBALS['use_error_exception'] ?? false;
+        $GLOBALS['use_error_exception'] = true;
+
+        if ($useCoreTransactions) {
+            if (!db_begin_transaction('hmcc_upload')) {
+                $GLOBALS['use_error_exception'] = $previousUseError;
+                Api::error('transaction_failed', 'Could not start a database transaction', 500);
+            }
+        } else {
+            $GLOBALS['sql_transaction_in_progress'] = true;
+            ps_query('START TRANSACTION', array(), '', -1, false, 0);
+        }
+
+        try {
+            $result = $callback();
+            if ($useCoreTransactions) {
+                if (!db_end_transaction('hmcc_upload')) {
+                    Api::error('transaction_failed', 'Could not commit the database transaction', 500);
+                }
+            } else {
+                ps_query('COMMIT', array(), '', -1, false, 0);
+            }
+            return $result;
+        } catch (\Throwable $e) {
+            try {
+                if ($useCoreTransactions) {
+                    db_rollback_transaction('hmcc_upload');
+                } else {
+                    ps_query('ROLLBACK', array(), '', -1, false, 0);
+                }
+            } catch (\Throwable $ignore) {
+                // Preserve the original failure.
+            }
+            throw $e;
+        } finally {
+            $GLOBALS['use_error_exception'] = $previousUseError;
+            if (!$useCoreTransactions) {
+                if ($previousFlag === null) {
+                    unset($GLOBALS['sql_transaction_in_progress']);
+                } else {
+                    $GLOBALS['sql_transaction_in_progress'] = $previousFlag;
+                }
+            }
+        }
+    }
+
     private static function uploadLockName(int $batchId, string $safeName, int $fileSize): string
     {
         return 'hmcc_upload_' . sha1($batchId . '|' . $safeName . '|' . $fileSize);
@@ -387,40 +528,69 @@ class Uploader
     public static function closeBatch(int $batchId, int $userId): array
     {
         Events::requireActorWithAny($userId, array('hmcc_review', 'hmcc_manage_events'));
-
-        $batch = Events::findBatch($batchId);
-        if ($batch === null) {
+        if ($batchId <= 0) {
             Api::error('not_found', 'Batch not found', 404);
         }
-        self::assertBatchAccess($batch, $userId);
-        if ($batch['upload_closed_at'] !== null) {
-            return $batch;
-        }
-        if (($batch['status'] ?? '') === 'void') {
-            Api::error('invalid_state', 'A voided batch cannot be closed', 409);
-        }
-        $eventStatus = (string) ($batch['event_status'] ?? '');
-        if (in_array($eventStatus, array('cancelled', 'finalized', 'reopened'), true)) {
-            Api::error('invalid_state', 'The event is not open for batch uploads', 409);
-        }
-
-        ps_query(
-            "UPDATE hmcc_batch
-                SET upload_closed_at = NOW(), status = 'analyzing', updated_at = NOW()
-              WHERE id = ? AND upload_closed_at IS NULL",
-            array('i', $batchId)
-        );
-
-        Events::audit($userId, 'batch.close', 'batch', $batchId, (int) $batch['event_id'], array(
-            'card_label' => $batch['card_label'],
-            'status' => 'analyzing',
-        ));
-
-        $fresh = Events::findBatch($batchId);
-        if ($fresh === null) {
+        $preBatch = Events::findBatch($batchId);
+        if ($preBatch === null) {
             Api::error('not_found', 'Batch not found', 404);
         }
-        return $fresh;
+        $eventId = (int) $preBatch['event_id'];
+
+        return self::runInTransaction(function () use ($batchId, $eventId, $userId): array {
+            $eventRows = ps_query('SELECT * FROM hmcc_event WHERE id = ? FOR UPDATE', array('i', $eventId));
+            if (count($eventRows) === 0) {
+                Api::error('not_found', 'Event not found', 404);
+            }
+            $event = $eventRows[0];
+            $batchRows = ps_query('SELECT * FROM hmcc_batch WHERE id = ? FOR UPDATE', array('i', $batchId));
+            if (count($batchRows) === 0) {
+                Api::error('not_found', 'Batch not found', 404);
+            }
+            $batchRow = $batchRows[0];
+            if ((int) $batchRow['event_id'] !== (int) $event['id']) {
+                Api::error('not_found', 'Batch not found', 404);
+            }
+            self::assertBatchAccess($batchRow, $userId);
+
+            if (($batchRow['upload_closed_at'] ?? null) !== null) {
+                $existing = Events::findBatch($batchId);
+                if ($existing === null) {
+                    Api::error('not_found', 'Batch not found', 404);
+                }
+                return $existing;
+            }
+            $batchStatus = (string) ($batchRow['status'] ?? '');
+            if ($batchStatus === 'void') {
+                Api::error('invalid_state', 'A voided batch cannot be closed', 409);
+            }
+            if ($batchStatus === 'reviewed') {
+                Api::error('invalid_state', 'A reviewed batch cannot be closed', 409);
+            }
+            $eventStatus = (string) ($event['status'] ?? '');
+            if (in_array($eventStatus, array('cancelled', 'finalized', 'reopened'), true)) {
+                Api::error('invalid_state', 'The event is not open for batch uploads', 409);
+            }
+
+            ps_query(
+                "UPDATE hmcc_batch
+                    SET upload_closed_at = NOW(), status = 'analyzing', updated_at = NOW()
+                  WHERE id = ?",
+                array('i', $batchId)
+            );
+
+            Events::audit($userId, 'batch.close', 'batch', $batchId, $eventId, array(
+                'card_label' => (string) ($batchRow['card_label'] ?? ''),
+                'previous_status' => $batchStatus,
+                'status' => 'analyzing',
+            ));
+
+            $fresh = Events::findBatch($batchId);
+            if ($fresh === null) {
+                Api::error('not_found', 'Batch not found', 404);
+            }
+            return $fresh;
+        });
     }
 
     public static function sanitizeFilename(string $originalFilename): string
