@@ -142,23 +142,35 @@ Key compose properties:
 
 ## S3 / Wasabi originals setup and validation gate (Task 15)
 
-Task 15 owns the detailed ResourceSpace S3/Wasabi storage integration and its
-validation gate. Before pointing production at the final 12 TB originals
-bucket:
+Gate status: **PENDING — staging validation required (not executed locally).**
+The full production checklist, staging commands, evidence templates, sign-off
+criteria, fallback decision tree and local-only verification log are in
+[`STORAGE_GATE.md`](STORAGE_GATE.md); the pure-PHP SigV4 validator is
+[`scripts/validate_object_storage.php`](scripts/validate_object_storage.php).
 
-1. Create a private Wasabi Singapore bucket for originals (and a separate
-   limited-access key pair for `hmcc-worker`: read/list/get only on that
-   bucket, no write/delete).
-2. Configure ResourceSpace's validated S3-backed originals path and preview
-   volume; keep previews/renditions on the local block volume.
-3. Validate with the Task 15 gate: upload through ResourceSpace, confirm the
-   object is stored in Wasabi under the expected key/prefix, read it back
-   through the worker read-only S3 path, verify previews are local, and run
-   an explicit delete test only on a disposable object (never production
-   originals). Confirm no credentials can write/delete from the worker key.
-4. Record bucket, region/endpoint, prefixes, key IDs (not secrets), versioning
-   settings and test evidence in the Task 15 report. Do not migrate the full
-   library before this gate passes.
+Before pointing production at the final 12 TB originals bucket:
+
+1. Create a private Wasabi Singapore bucket for originals and separate
+   least-privilege keys: an app key for ResourceSpace (originals bucket/prefix)
+   and a **read-only** worker key (List/Get only, no write/delete). Store all
+   secrets in mode-600 files outside git; evidence records key IDs only.
+2. Validate/adapt the ResourceSpace 11 S3 originals path on production-like
+   staging (community `s3_storage` plugin adapted for RS 11 or equivalent
+   `s3fs` route, without modifying core or official plugins) and keep
+   previews/renditions on the local DO block volume.
+3. Run the full [`STORAGE_GATE.md`](STORAGE_GATE.md) gate: validator app-key
+   write mode and worker read-only mode (`--read-only`, incl. PUT/DELETE 403
+   probes), upload JPG/HEIC/RAW/MP4 with Wasabi originals + local previews,
+   byte-identical download SHA-256, worker `S3Storage.open_original` +
+   media analysis, disposable quarantine delete cleanup, Wasabi→B2 backup and
+   B2→fresh MinIO/separate bucket restore, 11 TB sizing/latency, Cloudflare
+   large-upload path, and security/privacy/licensing/PDPO sign-off.
+4. Record bucket, region/endpoint, prefixes, key IDs (not secrets), plugin
+   patch/version, measured results and witnesses in the gate evidence template.
+   **Do not migrate the full 11 TB library before the gate passes.** If it
+   fails, STOP and record an approved fallback decision (dedicated-server
+   benchmark or revised storage per `docs/production-architecture-cost.md`) —
+   never silently switch architecture.
 
 ## Scheduled jobs (cron)
 
@@ -233,7 +245,10 @@ entry is safe because the script is idempotent:
 
 Use `scripts/backup.sh` nightly on the host and `scripts/restore_smoke.sh`
 quarterly (and after any backup configuration change). See the runbook for
-full schedule and secrets handling.
+full schedule and secrets handling. The storage gate checklist and evidence
+template for Wasabi→B2 backup and restore into fresh MinIO/separate test
+bucket are in [`STORAGE_GATE.md`](STORAGE_GATE.md) Step G (status PENDING —
+staging validation required).
 
 ```bash
 # The backup env file must exist, be readable by the cron/root user and be
