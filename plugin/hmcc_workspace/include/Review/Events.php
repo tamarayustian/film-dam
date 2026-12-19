@@ -422,7 +422,9 @@ class Events
                        (SELECT COUNT(*) FROM hmcc_item i WHERE i.event_id = e.id) AS item_count,
                        (SELECT COUNT(*) FROM hmcc_item i WHERE i.event_id = e.id AND i.review_state = 'pending') AS pending_count,
                        (SELECT COUNT(*) FROM hmcc_item i WHERE i.event_id = e.id AND i.review_state = 'keep') AS keep_count,
-                       (SELECT COUNT(*) FROM hmcc_item i WHERE i.event_id = e.id AND i.review_state = 'reject') AS reject_count
+                       (SELECT COUNT(*) FROM hmcc_item i WHERE i.event_id = e.id AND i.review_state = 'reject') AS reject_count,
+                       (SELECT MIN(i.purge_after) FROM hmcc_item i
+                          WHERE i.event_id = e.id AND i.review_state = 'reject' AND i.purge_after IS NOT NULL) AS earliest_purge_after
                   FROM hmcc_event e";
     }
 

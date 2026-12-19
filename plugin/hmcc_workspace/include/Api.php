@@ -18,6 +18,7 @@ require_once __DIR__ . '/Review/Setup.php';
 require_once __DIR__ . '/Review/Events.php';
 require_once __DIR__ . '/Review/Uploader.php';
 require_once __DIR__ . '/Review/ReviewService.php';
+require_once __DIR__ . '/Review/Finalizer.php';
 
 class ApiException extends \RuntimeException
 {
@@ -143,6 +144,8 @@ class Api
         self::register('review.events.get', array(self::class, 'reviewEventsGet'));
         self::register('review.events.close_cards', array(self::class, 'reviewEventsCloseCards'), true);
         self::register('review.events.cancel', array(self::class, 'reviewEventsCancel'), true);
+        self::register('review.events.finalize', array(self::class, 'reviewEventsFinalize'), true);
+        self::register('review.events.reopen', array(self::class, 'reviewEventsReopen'), true);
         self::register('review.batches.create', array(self::class, 'reviewBatchesCreate'), true);
         self::register('review.batches.list', array(self::class, 'reviewBatchesList'));
         self::register('review.batches.upload', array(self::class, 'reviewBatchesUpload'), true);
@@ -286,6 +289,22 @@ class Api
         self::requireAuthenticated();
         $eventId = self::requirePositiveInt($input, 'event_id');
         return \Hmcc\Review\Events::cancel($eventId, self::currentUserId());
+    }
+
+    private static function reviewEventsFinalize(array $input): array
+    {
+        self::requireAuthenticated();
+        $payload = self::reviewPayload($input);
+        $eventId = self::requirePositiveInt($payload, 'event_id');
+        return \Hmcc\Review\Finalizer::finalize($eventId, self::currentUserId());
+    }
+
+    private static function reviewEventsReopen(array $input): array
+    {
+        self::requireAuthenticated();
+        $payload = self::reviewPayload($input);
+        $eventId = self::requirePositiveInt($payload, 'event_id');
+        return \Hmcc\Review\Finalizer::reopen($eventId, self::currentUserId());
     }
 
     private static function reviewBatchesCreate(array $input): array

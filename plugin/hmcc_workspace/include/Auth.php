@@ -105,6 +105,7 @@ class Auth
         return array(
             'library' => self::isAuthenticated(),
             'review'  => self::can('hmcc_review'),
+            'manage_events' => self::can('hmcc_manage_events'),
             'people'  => self::can('hmcc_people_manage'),
             'actions' => self::can('hmcc_action_review'),
         );

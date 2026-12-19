@@ -639,7 +639,12 @@ class ReviewService
      */
     private static function eventAllowsReviewMutations(string $eventStatus, bool $isLead): bool
     {
-        return in_array($eventStatus, array('collecting', 'reviewing', 'ready'), true);
+        if (in_array($eventStatus, array('collecting', 'reviewing', 'ready'), true)) {
+            return true;
+        }
+        // R7: only FILM leads may change decisions (keep/reject/pending/defer)
+        // while a finalized event is reopened for corrections.
+        return $eventStatus === 'reopened' && $isLead;
     }
 
     /**

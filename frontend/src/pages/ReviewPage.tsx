@@ -15,6 +15,7 @@ import { useReviewKeyboard } from '../hooks/useReviewKeyboard';
 import ReviewGrid, { isItemDeferred, itemDisplayTitle } from '../components/ReviewGrid';
 import CompareOverlay from '../components/CompareOverlay';
 import ReviewToolbar, { REVIEW_FILTERS, batchStatusLabel, type ReviewFilterId } from '../components/ReviewToolbar';
+import EventFinalizationActions from '../components/EventFinalizationActions';
 import UploadCardModal from './UploadCardModal';
 
 interface ReviewNotice {
@@ -533,8 +534,11 @@ export default function ReviewPage({
 
   const overlayItem = overlay ? items.find((item) => item.resource_id === overlay.resourceId) ?? null : null;
   const effectiveEventStatus = eventStatus || eventDetail?.status || selectedEvent?.status || '';
-  const eventLocked =
-    effectiveEventStatus !== '' && !['collecting', 'reviewing', 'ready'].includes(effectiveEventStatus);
+  const isLead = bootstrap?.capabilities.manage_events === true;
+  const eventReviewOpen =
+    ['collecting', 'reviewing', 'ready'].includes(effectiveEventStatus) ||
+    (isLead && effectiveEventStatus === 'reopened');
+  const eventLocked = effectiveEventStatus !== '' && !eventReviewOpen;
   const selectedBatchOpen =
     selectedBatch != null && selectedBatch.status !== 'reviewed' && selectedBatch.status !== 'void';
   const scopeReady = selectedEventId != null && !itemsLoading && itemsError === null;
@@ -1064,6 +1068,18 @@ export default function ReviewPage({
         completeDisabledReason={completeDisabledReason}
         completing={completing}
       />
+
+      {selectedEvent ? (
+        <EventFinalizationActions
+          event={selectedEvent}
+          bootstrap={bootstrap}
+          onChanged={() => {
+            setEventsReloadKey((key) => key + 1);
+            setEventDetailReloadKey((key) => key + 1);
+            setItemsReloadKey((key) => key + 1);
+          }}
+        />
+      ) : null}
 
       <div className="hmcc-review-layout">
         <aside className="hmcc-review-sidebar" aria-label="Batches">

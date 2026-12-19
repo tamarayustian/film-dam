@@ -35,10 +35,9 @@ function HookHmcc_workspaceAllUpload_file_permission_check_override()
  */
 function HookHmcc_workspaceAllCheck_single_delete()
 {
-    if (!class_exists('Hmcc\\Review\\Uploader', false)) {
-        return false;
-    }
-    return \Hmcc\Review\Uploader::isInternalDelete();
+    $uploaderDelete = class_exists('Hmcc\\Review\\Uploader', false) && \Hmcc\Review\Uploader::isInternalDelete();
+    $quarantineDelete = class_exists('Hmcc\\Review\\Quarantine', false) && \Hmcc\Review\Quarantine::isInternalDelete();
+    return $uploaderDelete || $quarantineDelete;
 }
 
 /**
@@ -48,6 +47,10 @@ function HookHmcc_workspaceAllCheck_single_delete()
 function HookHmcc_workspaceAllBeforedeleteresourcefromdb($ref)
 {
     if (class_exists('Hmcc\\Review\\Uploader', false) && \Hmcc\Review\Uploader::isInternalDelete()) {
+        $GLOBALS['use_error_exception'] = true;
+        return;
+    }
+    if (class_exists('Hmcc\\Review\\Quarantine', false) && \Hmcc\Review\Quarantine::isInternalDelete()) {
         $GLOBALS['use_error_exception'] = true;
     }
 }

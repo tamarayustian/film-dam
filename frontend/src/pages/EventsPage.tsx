@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { apiCall } from '../lib/api';
 import type { BootstrapData, ReviewEvent } from '../lib/types';
 import { useBootstrap } from '../hooks/useBootstrap';
+import EventFinalizationActions from '../components/EventFinalizationActions';
 import UploadCardModal from './UploadCardModal';
 
 interface EventsPageProps {
@@ -16,7 +17,7 @@ function errorMessage(error: unknown, fallback: string): string {
 }
 
 export default function EventsPage({ bootstrap: bootstrapProp = null }: EventsPageProps) {
-  useBootstrap(bootstrapProp);
+  const bootstrap = useBootstrap(bootstrapProp);
 
   const [events, setEvents] = useState<ReviewEvent[]>([]);
   const [loading, setLoading] = useState(true);
@@ -208,6 +209,11 @@ export default function EventsPage({ bootstrap: bootstrapProp = null }: EventsPa
                 >
                   Upload card
                 </button>
+                <EventFinalizationActions
+                  event={ev}
+                  bootstrap={bootstrap}
+                  onChanged={() => setReloadKey((key) => key + 1)}
+                />
               </div>
             </li>
           ))}

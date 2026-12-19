@@ -15,6 +15,7 @@ export interface BootstrapCapabilities {
   review: boolean;
   people: boolean;
   actions: boolean;
+  manage_events?: boolean;
 }
 
 export interface BootstrapFieldIds {

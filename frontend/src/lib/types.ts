@@ -70,6 +70,7 @@ export interface ReviewEvent {
   finalized_by?: number | null;
   finalized_at?: string | null;
   reopen_count?: number;
+  earliest_purge_after?: string | null;
   created_by: number | null;
   created_at: string;
   updated_at: string;

@@ -1577,6 +1577,69 @@ body {
   font-weight: 650;
 }
 
+.hmcc-event-finalization {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.hmcc-event-finalization-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.hmcc-event-finalization-note {
+  font-size: 0.8rem;
+}
+
+.hmcc-finalize-result {
+  padding: 10px 12px;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  background: #f8fafc;
+  font-size: 0.85rem;
+}
+
+.hmcc-finalize-result p {
+  margin: 0 0 6px;
+}
+
+.hmcc-finalize-filenames,
+.hmcc-finalize-preview ol {
+  margin: 0;
+  padding-left: 20px;
+  font-size: 0.82rem;
+}
+
+.hmcc-finalize-modal,
+.hmcc-reopen-modal {
+  max-height: 86vh;
+  overflow-y: auto;
+}
+
+.hmcc-finalize-summary ul,
+.hmcc-finalize-blockers ul {
+  margin: 6px 0 0;
+  padding-left: 20px;
+  font-size: 0.85rem;
+}
+
+.hmcc-finalize-blockers {
+  margin: 10px 0;
+  padding: 10px 12px;
+  border: 1px solid #f1c0c0;
+  border-radius: 8px;
+  background: #fff5f5;
+  color: #7f1d1d;
+}
+
+.hmcc-finalize-preview {
+  margin-top: 10px;
+}
+
 @media (max-width: 900px) {
   .hmcc-review-layout {
     grid-template-columns: minmax(0, 1fr);
