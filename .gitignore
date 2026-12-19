@@ -6,3 +6,9 @@
 # Local-only docs and sample media (never upload)
 /data/
 /docs/
+
+# HMCC workspace local scratch / tool caches
+/hmcc-workspace/.superpowers/
+/hmcc-workspace/frontend/node_modules/
+**/.pytest_cache/
+**/__pycache__/

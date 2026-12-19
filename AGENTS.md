@@ -4,10 +4,11 @@ Guidelines for agents working in this repository.
 
 ## Project scope
 
-- This repository contains **only the working ResourceSpace 11 local demo** under `resourcespace11-demo/`.
+- `resourcespace11-demo/` is the working ResourceSpace 11 local demo (port 8082).
+- `hmcc-workspace/` is the HMCC FILM one-stop DAM implementation: `hmcc_workspace` ResourceSpace plugin + React SPA, bundled Python `hmcc-worker`, deployment/ops docs, and end-to-end tests. Its architecture, deployment, and storage gate docs live under `hmcc-workspace/deploy/` and `hmcc-workspace/docs/`.
 - Root `data/` (sample media) and `docs/` (local design/planning docs) are local-only, listed in `.gitignore`, and must never be committed or pushed.
 - Other trial stacks (`immich-demo`, `phrasea-demo`, `resourcespace-demo`) are archived outside the repo at `../film-dam-archive/` and are not part of this project.
-- Keep `resourcespace11-demo/README.md` and `DEMO-NOTES.md` accurate when changing the demo stack.
+- Keep `resourcespace11-demo/README.md`, `DEMO-NOTES.md`, and `hmcc-workspace/README.md` accurate when changing the stack.
 
 ## Local demo
 
@@ -34,4 +35,5 @@ Accepted types: `feat`, `fix`, `refactor`, `perf`, `docs`, `test`, `chore`, `sty
 
 ## Pre-launch TODOs
 
-- None currently recorded for this repository.
+- Execute `hmcc-workspace/deploy/STORAGE_GATE.md` on real staging with witnesses (Wasabi Singapore originals, DO block storage previews, B2 backup/restore, Cloudflare >100 MB path, real HEIC/RAW); resolve worker preview-access/topology gate W1–W4 and ResourceSpace 11 S3 integration before any 11 TB migration. All real gate evidence is currently PENDING.
+- Follow up pre-pilot gaps documented in `hmcc-workspace/docs/operations-runbook.md`: manual capture-time/QC-waiver/batch-offset/reviewer-reassignment/void recovery controls and generic existing-library face/video backfill.
