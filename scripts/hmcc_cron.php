@@ -24,6 +24,11 @@
  *   HMCC_CRON_USER    ResourceSpace admin user ref (default: first admin-group user, else 1)
  */
 
+if (PHP_SAPI !== 'cli') {
+    fwrite(STDERR, "hmcc_cron: CLI only\n");
+    exit(1);
+}
+
 $rsRoot = getenv('HMCC_RS_ROOT') ?: '/var/www/resourcespace';
 $cronUserRef = (int) (getenv('HMCC_CRON_USER') ?: 0);
 

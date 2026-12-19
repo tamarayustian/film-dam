@@ -1288,6 +1288,30 @@ def test_configured_hidden_collections_from_plugin_config_are_skipped(
     assert len(plugin_queries) == 2
 
 
+def test_hidden_collection_config_query_error_fails_closed(
+    tmp_path, layout, ollama
+):
+    from hmcc_worker.jobs import suggest_actions
+
+    make_jpeg(layout.preview_path(506, "scr"), width=800, height=600)
+
+    class BrokenPluginConfigConnection(FakeActionConnection):
+        def handle(self, sql, params):
+            if "from plugins" in " ".join(sql.split()).lower():
+                raise RuntimeError("plugin config lookup failed")
+            return super().handle(sql, params)
+
+    conn = BrokenPluginConfigConnection(
+        resources={506: {"file_extension": "jpg", "archive": 0}},
+        items={506: item_row(506, item_id=56)},
+    )
+    ctx = make_ctx(conn, layout, ext="jpg", ollama_url=ollama.url)
+    with pytest.raises(RuntimeError, match="plugin config lookup failed"):
+        run_suggest(ctx, resource_id=506, item_id=56)
+    assert ollama.requests == []
+    assert conn.suggestions == []
+
+
 def test_malformed_payload_missing_resource_id_raises(tmp_path, layout):
     from hmcc_worker.jobs import suggest_actions
 

@@ -16,6 +16,46 @@ from .storage import LocalFilestoreStorage, S3Storage
 log = logging.getLogger("hmcc_worker")
 
 
+class JobTimeoutError(TimeoutError):
+    """Raised inside a job handler when HMCC_JOB_TIMEOUT_S expires."""
+
+
+def _run_job_with_timeout(handler, job, ctx, timeout_s: float):
+    """Execute ``handler(job, ctx)`` with a per-job wall-clock timeout.
+
+    Uses ``signal.setitimer``/``SIGALRM`` on the main thread only; when the
+    timeout is disabled (<=0), unavailable, or called off the main thread the
+    handler runs directly. The previous handler and timer are always restored.
+    """
+    try:
+        timeout_value = float(timeout_s)
+    except (TypeError, ValueError):
+        timeout_value = 0.0
+    if (
+        timeout_value <= 0
+        or not hasattr(signal, "SIGALRM")
+        or not hasattr(signal, "setitimer")
+        or threading.current_thread() is not threading.main_thread()
+    ):
+        return handler(job, ctx)
+
+    def _on_timeout(_signum, _frame):
+        raise JobTimeoutError(f"job timed out after {timeout_value:g}s")
+
+    old_handler = signal.getsignal(signal.SIGALRM)
+    signal.signal(signal.SIGALRM, _on_timeout)
+    try:
+        # Repeating interval so a broad except in a handler cannot swallow the
+        # timeout permanently while the job continues running.
+        signal.setitimer(signal.ITIMER_REAL, timeout_value, 0.25)
+        return handler(job, ctx)
+    finally:
+        try:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+        finally:
+            signal.signal(signal.SIGALRM, old_handler)
+
+
 def build_context(config: Config | None = None) -> WorkerContext:
     config = config or Config.from_env()
     conn = db.connect(config)
@@ -61,10 +101,23 @@ def run_forever(
     # documents the full set owned by this worker across tasks.
     types = list(job_types) if job_types is not None else list(JOB_HANDLERS.keys())
     poll_seconds = max(0.05, float(ctx.config.poll_seconds))
+    timeout_s = float(getattr(ctx.config, "job_timeout_s", 900.0) or 0.0)
+    backoff_seconds = tuple(
+        getattr(ctx.config, "retry_backoff_seconds", queue.RETRY_BACKOFF_SECONDS)
+        or queue.RETRY_BACKOFF_SECONDS
+    )
 
     while not stop_event.is_set():
         try:
-            job = queue.claim_job(ctx.conn, ctx.worker_id, types)
+            job = queue.claim_job(
+                ctx.conn,
+                ctx.worker_id,
+                types,
+                stale_seconds=int(
+                    getattr(ctx.config, "job_stale_seconds", queue.DEFAULT_STALE_SECONDS)
+                    or queue.DEFAULT_STALE_SECONDS
+                ),
+            )
         except Exception as exc:  # connection/transient DB error
             log.exception("claim_job failed: %s", exc)
             stop_event.wait(poll_seconds)
@@ -91,19 +144,36 @@ def run_forever(
                     "failed",
                     None,
                     f"no handler registered for job type {job_type}",
+                    backoff_seconds=backoff_seconds,
                 )
             except Exception:
                 log.exception("finish_job failed for unhandled job %s", job_id)
             continue
 
         try:
-            result: dict[str, Any] = handler(job, ctx)
-            queue.finish_job(ctx.conn, job_id, "succeeded", result, None)
+            result: dict[str, Any] = _run_job_with_timeout(
+                handler, job, ctx, timeout_s
+            )
+            queue.finish_job(
+                ctx.conn,
+                job_id,
+                "succeeded",
+                result,
+                None,
+                backoff_seconds=backoff_seconds,
+            )
             log.info("job %s (%s) succeeded", job_id, job_type)
         except Exception as exc:
             log.exception("job %s (%s) failed: %s", job_id, job_type, exc)
             try:
-                queue.finish_job(ctx.conn, job_id, "failed", None, str(exc))
+                queue.finish_job(
+                    ctx.conn,
+                    job_id,
+                    "failed",
+                    None,
+                    str(exc),
+                    backoff_seconds=backoff_seconds,
+                )
             except Exception:
                 log.exception("finish_job failed for job %s", job_id)
 

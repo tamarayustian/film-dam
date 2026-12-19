@@ -190,8 +190,59 @@ class S3Storage(LocalFilestoreStorage):
         key = self._original_key(resource_id)
         response = self._client.get_object(Bucket=self.bucket, Key=key)
         body = response["Body"]
-        # Normalize to BytesIO when the client returns a stream that may not
-        # support context-manager seek semantics expected by callers.
+        # Return the S3 streaming body as a read-only file-like wrapper so the
+        # worker never buffers an entire (potentially multi-GB) original in
+        # memory. Callers copy in chunks/read incrementally and close via the
+        # context manager, which closes the underlying HTTP stream.
+        if isinstance(body, (bytes, bytearray, memoryview)):
+            return io.BytesIO(bytes(body))
         if hasattr(body, "read"):
-            return io.BytesIO(body.read())
-        return io.BytesIO(body)
+            return _S3StreamingBody(body)
+        raise OSError("S3 get_object returned a body that is not readable")
+
+
+class _S3StreamingBody:
+    """Read-only streaming wrapper around a boto3/S3 response body."""
+
+    def __init__(self, body: Any):
+        self._body = body
+        self._closed = False
+
+    def read(self, size: int = -1) -> bytes:
+        if self._closed:
+            raise ValueError("I/O operation on closed S3 stream")
+        if size is None:
+            return self._body.read()
+        if int(size) < 0:
+            return self._body.read()
+        return self._body.read(int(size))
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        close = getattr(self._body, "close", None)
+        if callable(close):
+            close()
+
+    def __enter__(self) -> "_S3StreamingBody":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        self.close()
+        return False
+
+    def __iter__(self):
+        return self
+
+    def __next__(self) -> bytes:
+        chunk = self.read(1024 * 1024)
+        if not chunk:
+            raise StopIteration
+        return chunk
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass

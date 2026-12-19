@@ -510,6 +510,7 @@ def test_config_duplicate_defaults_and_env(monkeypatch):
     cfg = Config.from_env(
         {
             "HMCC_CLIP_URL": "http://clip.local:9000",
+            "HMCC_CLIP_ALLOWED_HOSTS": "clip.local, GPU.example ",
             "HMCC_DUP_COSINE_THRESHOLD": "0.9",
             "HMCC_DUP_TIME_WINDOW_S": "20",
             "HMCC_DUP_VIDEO_FRAMES": "4",
@@ -519,6 +520,7 @@ def test_config_duplicate_defaults_and_env(monkeypatch):
         }
     )
     assert cfg.clip_url == "http://clip.local:9000"
+    assert cfg.clip_allowed_hosts == ("clip.local", "gpu.example")
     assert cfg.dup_cosine_threshold == 0.9
     assert cfg.dup_time_window_s == 20
     assert cfg.dup_video_frames == 4
@@ -1058,3 +1060,18 @@ def test_group_duplicates_registered_in_worker_registry():
     assert JOB_HANDLERS["group_duplicates"] is group_duplicates.process
     assert "analyze_item" in JOB_HANDLERS
     assert "group_duplicates" in PYTHON_JOB_TYPES
+
+
+def test_video_original_size_limit_skips_item_permanently(tmp_path):
+    layout = LocalLayout(tmp_path / "filestore")
+    video_ref = 2003
+    src = make_mp4(tmp_path / "clip.mp4")
+    layout.original_path(video_ref, "mp4").write_bytes(src.read_bytes())
+    items = [video_item(3, "2026-04-05 16:20:01", resource_id=video_ref)]
+    conn = FakeDuplicateConnection(items=items, clip_vectors={})
+    ctx = make_context(conn, tmp_path, max_original_bytes=8)
+    result = run_job(ctx, 7)
+    assert result["items"] == 1
+    assert result["items_with_vectors"] == 0
+    assert result["skipped_unreadable_video"] == 1
+    assert result["groups"] == 0

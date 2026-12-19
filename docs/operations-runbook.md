@@ -158,8 +158,14 @@ docker compose -f deploy/docker-compose.worker.yml up -d hmcc-worker
   (`HMCC_RS_NETWORK`) and the private Ollama network
   (`HMCC_OLLAMA_NETWORK`);
 - filestore bind-mounted read-only where local preview access exists (see
-  placement gate above); worker container root filesystem is read-only with
-  `/tmp` tmpfs;
+  placement gate above); worker container root filesystem is read-only;
+- writable named scratch volume `worker_scratch` mounted at `/scratch` with
+  `TMPDIR=/scratch` (not a small tmpfs) for streaming/copying originals and
+  temporary video frames. Size the Docker volume for at least the largest
+  original/video plus extracted frames and concurrent working files (for
+  example 50–100 GB on the app host, monitored for free space), and set
+  optional `HMCC_MAX_ORIGINAL_BYTES` as an additional size guard. A small
+  64 MB `/tmp` tmpfs remains for minor tool temp usage;
 - CPU/memory limits, `cap_drop: ALL`, `no-new-privileges`, JSON log rotation;
 - S3 originals credentials must be Wasabi **read-only** (get/list only);
 - optional single-host `ollama` service is enabled only with `--profile
@@ -173,19 +179,52 @@ defaults to 2 seconds.
 
 ## 4. Configuration reference
 
-- Host deploy env: `deploy/.env` (from `deploy/.env.example`): DB connection,
-  filestore scramble key/path, read-only Wasabi originals keys, local
-  `clip`/`faces` URLs, local Ollama URL/model/allowed hosts, worker poll and
-  retry backoff, QC/duplicate/face thresholds, log limits.
-- Plugin config (DB-stored plugin config / setup page): field and collection
-  IDs, `hmcc_dup_time_window_s` (15), `hmcc_dup_cosine_threshold` (0.85),
-  `hmcc_dup_video_frames` (8), `hmcc_blur_percentile` (15),
-  `hmcc_min_preview_px` (1000), `hmcc_min_face_det_score` (0.65),
-  `hmcc_min_face_bbox_px` (48), `hmcc_face_cluster_threshold` (0.62),
-  `hmcc_face_video_samples` (6), `hmcc_quarantine_retention_days` (30),
-  `hmcc_action_provider` (`ollama` only), `hmcc_action_model`,
-  `hmcc_action_endpoint` (local URL), `hmcc_action_prompt_version`, action
-  concurrency/rate limits.
+Two separate configuration surfaces exist; changing one does not configure the
+other:
+
+### 4.1 Worker environment (`deploy/.env` -> `hmcc-worker` container)
+
+The Python worker reads **only environment variables**, never plugin DB
+config. Recreate the worker container after changing any of them. The complete
+list with defaults and comments is in `deploy/.env.example`:
+
+- Database/filestore/S3: `HMCC_DB_*`, `HMCC_FILESTORE_PATH`,
+  `HMCC_FILESTORE_SCRAMBLE_KEY`, `HMCC_FILESTORE_EVENSPREAD`, `HMCC_S3_ENDPOINT`,
+  `HMCC_S3_BUCKET`, `HMCC_S3_ACCESS_KEY`, `HMCC_S3_SECRET_KEY`,
+  `HMCC_S3_PREFIX`, `HMCC_MAX_ORIGINAL_BYTES` (0 = unlimited).
+- Worker loop/queue: `HMCC_WORKER_ID`, `HMCC_WORKER_POLL_SECONDS` (2),
+  `HMCC_RETRY_BACKOFF_SECONDS` (`60,300,1800`), `HMCC_JOB_STALE_SECONDS`
+  (1800; running jobs older than this are reclaimed/failed), `HMCC_JOB_TIMEOUT_S`
+  (900; per-job wall-clock timeout, <=0 disables), `HMCC_WORKER_SCRATCH_VOLUME`,
+  and `TMPDIR=/scratch` in compose.
+- Local sidecars/services: `HMCC_CLIP_URL` (`http://clip:8000`),
+  `HMCC_CLIP_TIMEOUT_S` (30), `HMCC_CLIP_ALLOWED_HOSTS`,
+  `HMCC_FACES_URL` (`http://faces:8001`), `HMCC_FACES_TIMEOUT_S` (30),
+  `HMCC_FACES_ALLOWED_HOSTS`, `HMCC_OLLAMA_URL` (`http://ollama:11434`),
+  `HMCC_OLLAMA_ALLOWED_HOSTS`, `HMCC_ACTION_MODEL`, `HMCC_ACTION_PROMPT_VERSION`
+  (`v1` only), `HMCC_ACTION_MAX_FRAMES` (12), `HMCC_ACTION_TIMEOUT_S` (120).
+  All three service URLs pass the same fail-closed local/private endpoint gate.
+- Worker-only advisory thresholds: `HMCC_MIN_PREVIEW_PX`, `HMCC_PREVIEW_MAX_PX`,
+  `HMCC_BLUR_PERCENTILE`, `HMCC_BLUR_ABS_THRESHOLD`,
+  `HMCC_EXPOSURE_CLIP_FRACTION`, `HMCC_EXPOSURE_BRIGHT_MEAN`,
+  `HMCC_EXPOSURE_DARK_MEAN`, `HMCC_DUP_*`, `HMCC_FACE_*`,
+  `HMCC_MIN_FACE_*`, `HMCC_VIDEO_*` (see `deploy/.env.example`).
+
+### 4.2 Plugin config (DB-stored plugin config / setup page)
+
+Consumed only by PHP/plugin code: field and collection IDs
+(`hmcc_person_field`, `hmcc_action_field`, workspace/collection IDs,
+`hmcc_view_title_field`, `hmcc_filename_field`), `hmcc_quarantine_retention_days`
+(30), `hmcc_action_backfill_limit` (50 max), and `hmcc_job_stale_seconds`
+(1800) used by the admin Jobs page to decide when a running job is stale for
+explicit retry. Legacy defaults in `config/config.php` such as
+`hmcc_dup_*`, `hmcc_min_preview_px`, `hmcc_face_*`, `hmcc_action_model`,
+`hmcc_action_endpoint` or `hmcc_action_prompt_version` are **not read by the
+Python worker** and do not configure duplicate/QC/face thresholds, Ollama URL,
+model or prompt version; set the corresponding `HMCC_*` environment variables
+in `deploy/.env` instead. The worker fixes provider to local `ollama` and only
+implements prompt version `v1`.
+
 - Thresholds are pilot-calibrated defaults, not accuracy guarantees. Change
   them with a recorded reason and re-run duplicate/face/action checks.
 
@@ -227,13 +266,32 @@ the admin actor.
 ### 5.3 Worker loop and job retry behavior
 
 - Worker claims queued jobs transactionally (`FOR UPDATE SKIP LOCKED`) in
-  priority/id order, increments attempts, applies exponential retry backoff
-  (`60, 300, 1800` seconds by default) until `max_attempts` (default 3), then
-  marks `failed` with `last_error`.
+  priority/id order, increments attempts, applies retry backoff from
+  `HMCC_RETRY_BACKOFF_SECONDS` (`60, 300, 1800` seconds by default) until
+  `max_attempts` (default 3), then marks `failed` with `last_error`.
+- Each job handler runs under a per-job timeout (`HMCC_JOB_TIMEOUT_S`, default
+  900 s) via `SIGALRM`; on timeout the active transaction is rolled back by the
+  handler error path, the job is marked failed with the timeout error, and
+  normal retry/backoff rules apply. A job that runs longer than the timeout
+  cannot hold its `running` lock indefinitely.
+- Crashed/restarted worker jobs are reclaimed: a `running` job whose `locked_at`
+  is older than `HMCC_JOB_STALE_SECONDS` (default 1800 s) is eligible for the
+  next claim (incrementing attempts), and a stale job that already exhausted
+  `max_attempts` is marked `failed` with `last_error='stale_timeout'` (or
+  requeued fresh if a rerun was requested while running) instead of looping.
+  Keep `HMCC_JOB_STALE_SECONDS` greater than `HMCC_JOB_TIMEOUT_S`.
+- Rerun coalescing: a duplicate trigger while a job with the same dedupe key is
+  already `running` updates payload/priority and sets `rerun_requested=1`
+  while preserving the running lock/attempts. When the in-flight attempt
+  finishes (success/failure/cancel or exhausted retries), the job is requeued
+  fresh (`attempts=0`, available immediately, flag cleared) so the new trigger
+  is not lost. Terminal jobs requeue clean with `rerun_requested=0`.
 - Failed jobs are not deleted. Leads with `hmcc_job_admin` review failures in
-  `#jobs` and explicitly retry failed/cancelled jobs (resets attempts, queue
-  state, locks, result and error; writes `job.retry` audit with before/after).
-- Queued/running/succeeded jobs are not retryable (`409 invalid_state`).
+  `#jobs` and explicitly retry failed/cancelled jobs **and stale running jobs**
+  (a running job is stale when `locked_at` is older than plugin config
+  `hmcc_job_stale_seconds`; retry resets attempts/queue state/locks/result/error
+  and `rerun_requested`, writes `job.retry` audit with before/after). Fresh
+  queued/running/succeeded jobs are not retryable (`409 invalid_state`).
 - Enrichment failures (duplicate, face, action) never block review or
   finalization; required item analysis (`analysis_state=ready`) does block
   finalization for kept items until ready or manually resolved per spec.
@@ -323,6 +381,18 @@ privileges (plus `SELECT` on `mysql.user`/`information_schema`); the temp
 user receives ``ALL PRIVILEGES ON `hmcc_restore_smoke_*`.*`` only. A malicious
 dump containing `USE mysql;` or a fully-qualified write to production fails
 before/at import, and cleanup verifies the temp user and database are gone.
+Because the nightly dump includes `--routines --events --triggers` and views,
+DEFINER clauses that would require global SUPER/SET_UID are normalized after
+preflight by a quote/comment-aware stream filter: `DEFINER=<account>` tokens
+outside string literals (including in mysqldump `/*!NNNNN DEFINER=... */`
+comments) are removed so MariaDB creates objects as the restricted temp user.
+Data/string literals are preserved byte-for-byte and no global privileges are
+granted. This depends on the host having `awk` (standard on Linux/macOS), keeping
+`scripts/strip_definers.awk` alongside `scripts/restore_smoke.sh`, and on the
+DB server allowing the temp user to create routines/triggers/events under its
+own definer; if a server enforces binary-log restrictions
+(`log_bin_trust_function_creators=0`), record that boundary and create the
+objects with an approved compatible server setting rather than granting SUPER.
 
 Connection modes: `RESTORE_DB_MODE=auto` uses host `mysql` if present,
 otherwise `docker exec` into `DB_CONTAINER` (default `resourcespace11-db`).
@@ -417,20 +487,26 @@ Step G; status there is PENDING until staging execution.
    `HMCC_OLLAMA_ALLOWED_HOSTS=<private-ollama-host>` in `deploy/.env`.
 3. The worker validates the endpoint is local/private (privacy gate); any
    external URL is rejected. No previews/frames leave the private network.
-4. `HMCC_ACTION_PROMPT_VERSION` is a fixed string (default `v1`) identifying
-   the prompt JSON contract in `worker/hmcc_worker/actions.py` /
-   `action_labels.py`. The model must return strict JSON using only the ten
-   fixed labels: `smiling`, `praying`, `laughing`, `communion`, `running`,
-   `preaching`, `baptism`, `worship`, `talking`, `chatting`. Invalid output is
-   discarded; existing suggestions are not auto-approved or silently removed.
+4. `HMCC_ACTION_PROMPT_VERSION` only supports `v1` (the prompt JSON contract
+   in `worker/hmcc_worker/actions.py` / `action_labels.py`); setting any other
+   value makes `suggest_actions` fail closed with a configuration error. The
+   model must return strict JSON using only the ten fixed labels: `smiling`,
+   `praying`, `laughing`, `communion`, `running`, `preaching`, `baptism`,
+   `worship`, `talking`, `chatting`. Invalid output is discarded; existing
+   suggestions are not auto-approved or silently removed.
 5. Suggestions are stored `pending`; approval writes field nodes only via
    explicit human review (`#actions`). Manual tags are never removed by
    suggestion decisions. Approving/rejecting changes searchability as
    designed and is audited.
-6. When changing model or prompt version, update `HMCC_ACTION_PROMPT_VERSION`
-   so new pending suggestions are distinguishable; approved tags remain.
-   Benchmark CPU throughput/backlog (12 frames max per video by default) and
-   schedule backfill off-peak; all processing stays local.
+6. To change models, update `HMCC_ACTION_MODEL` in `deploy/.env` and recreate
+   the worker; model name is part of the suggestion uniqueness key so new
+   pending suggestions remain distinguishable. Changing the prompt contract
+   requires a code release adding a new supported prompt version (not a
+   runtime config edit); keep `v1` until then. Benchmark CPU throughput/backlog
+   (12 frames max per video by default) and schedule backfill off-peak; all
+   processing stays local. Plugin config fields `hmcc_action_model`,
+   `hmcc_action_endpoint`, `hmcc_action_prompt_version` do not configure the
+   worker.
 
 ## 10. Quarantine and purge policy
 
@@ -469,9 +545,12 @@ Step G; status there is PENDING until staging execution.
 ## 12. Incident recovery
 
 - **Worker down / crash loop:** uploads and review still work; queued jobs
-  wait. Check `docker compose ... logs`, disk space, DB connectivity and
-  Ollama. Restart `hmcc-worker`; jobs retry with backoff. After recovery,
-  review failed jobs in `#jobs` and retry failed/cancelled ones explicitly.
+  wait. Check `docker compose ... logs`, scratch volume free space, DB
+  connectivity and Ollama. Restart `hmcc-worker`; work that was `running` is
+  reclaimed after `HMCC_JOB_STALE_SECONDS` (or fails with `stale_timeout` once
+  attempts are exhausted) and queued/failed jobs retry with backoff. After
+  recovery, review failed jobs in `#jobs` and retry failed/cancelled/stale
+  running jobs explicitly.
 - **Ollama down or unreachable:** action enrichment fails/retries without
   blocking review/finalization. Verify local endpoint/`HMCC_OLLAMA_ALLOWED_HOSTS`;
   backfill can be re-run from `#actions` once local inference is healthy.
@@ -496,8 +575,11 @@ Step G; status there is PENDING until staging execution.
 - **Corrupt/unsupported upload or missing metadata:** item analysis records
   `analysis_error`/flags (e.g. `preview_unavailable`, `missing_time`); reviewer
   replaces/rejects or lead corrects with audit. Never auto-reject or auto-delete.
-- **Legacy edit/delete of staging resource:** reconciliation flags missing
-  resource; finalization refuses until resolved; audit records changes.
+- **Legacy edit/delete of a staging resource outside the plugin:** the plugin
+  does not continuously reconcile external core-table edits/deletes of staging
+  resources. An externally deleted resource can cause finalization or worker
+  jobs to fail with missing-resource errors; restore/replace the asset or
+  follow the incident procedure. Only plugin actions are audited.
 - **Suspected credential leak:** rotate affected Wasabi/B2/DB keys immediately,
   review audit/access logs, restrict network, verify no external AI endpoints
   configured.
@@ -524,6 +606,8 @@ Step G; status there is PENDING until staging execution.
 | `docker compose config` fails | Ensure `.env` syntax is valid; compose file uses defaults so sample env works. Validate profile/service names. |
 | Worker container exits immediately | `logs` for DB auth/connection, filestore path, invalid env; verify `HMCC_DB_*`, network `rs-internal`, and read-only key/bucket. If SQLite/FileNotFound on filestore, confirm worker placement/preview-access decision (`deploy/STORAGE_GATE.md` Step E) — a separate worker droplet does not have the main app's single-attach block preview volume. |
 | Jobs stuck queued | Confirm worker running and `HMCC_OLLAMA_URL`/sidecars reachable for their types; check `hmcc_job.available_at` backoff; check `#jobs` counts. |
+| Jobs stuck running / worker restarted | Confirm logs and restart `hmcc-worker`; stale locks older than `HMCC_JOB_STALE_SECONDS` are reclaimed automatically or failed with `stale_timeout`; a lead with `hmcc_job_admin` can retry stale running jobs via `#jobs`/`jobs.retry`. Check scratch volume space and job timeout (`HMCC_JOB_TIMEOUT_S`). |
+| `DEFINER` error during restore smoke | Ensure dump includes routines/views/triggers/events and host has `awk`; the script strips DEFINER clauses for the restricted temp user after preflight. Never grant SUPER to the temp user; if server binary-log restrictions block object creation, record the boundary and use an approved compatible server setting. |
 | Required analysis failed | Item shows `analysis_error`/flags; worker retry from `#jobs` if failed; reviewer replaces/rejects or lead corrects per spec; kept items must be `analysis_state=ready` to finalize. |
 | Cannot finalize | Read API error: unresolved items, unreviewed batches, `analysis_not_ready`, `missing_captured_at`, missing resource/collection/field, or collection collision. Resolve precondition; never bypass. |
 | Upload rejected | Accepted formats JPEG/JPG, HEIC/HEIF, RAW list, MP4/MOV; `.exe`/`.txt`/spoofed MIME rejected. Check size limit and actual content type. |
@@ -550,7 +634,66 @@ Step G; status there is PENDING until staging execution.
   secrets rotation and incident recovery; ResourceSpace admins own users,
   groups, fields and plugin configuration.
 
-## 16. Verification commands in this repository
+## 16. Known limitations / pre-pilot follow-ups
+
+These are honest known gaps or gates before broad production use; they are not
+silently implemented by this runbook:
+
+- **Worker placement / preview-access topology gate (PENDING):** the locked
+  separate 4 vCPU / 32 GB Ollama worker droplet cannot mount the main app
+  droplet's single-attach block preview volume, while `hmcc-worker` reads
+  previews from local `HMCC_FILESTORE_PATH` and has no HTTP/object preview
+  fetch. Choose/approve/implement/validate a path in `deploy/STORAGE_GATE.md`
+  Step E before sign-off as described in Section 2.
+- **S3 originals region/key mapping staging gate (PENDING):** validate the
+  ResourceSpace 11 S3 originals integration, `S3Storage._original_key` mapping
+  vs the chosen storage layout (DB metadata currently has no `s3_key`), and
+  boto3 region configuration against Wasabi Singapore (`ap-southeast-1`) on
+  production-like staging (`deploy/STORAGE_GATE.md`).
+- **Existing-library backfill scope reductions:** there is no generic
+  existing-library face/video backfill for assets without `hmcc_item` rows.
+  Existing official `resource_face` rows can be mirrored with
+  `scripts/sync_face_observations.php`, and `suggest_actions` supports
+  existing-library action backfill, but video frame face detection,
+  `analyze_item`, duplicate grouping, and video action processing require
+  `hmcc_item` workflow rows created through the workspace upload path. Plan a
+  pilot migration/backfill decision rather than assuming automatic coverage of
+  every legacy asset.
+- **Manual recovery/UI scope parked:** manual capture-time entry, QC waiver,
+  batch clock-offset editing, reassign, and void recovery UI/API workflows are
+  parked as scope reductions for this phase; handle stuck/failed analysis
+  items through the documented review paths/DB-assisted incident procedure with
+  audit, and do not expect dedicated UI screens for these operations yet.
+- **Privacy-gate DNS rebinding residual (TOCTOU):** CLIP, faces and Ollama
+  endpoints are fail-closed validated (ambiguous numeric hosts rejected,
+  every resolved address must be loopback/private or explicitly allowlisted,
+  proxies disabled, redirects rejected, TLS verified). Validation resolves DNS
+  before urllib resolves/connects again; a malicious/compromised DNS server
+  could return a private address during validation and a public address at
+  connect time. Keep service names in private Docker/private networks and do
+  not use untrusted DNS for allowlisted hostnames. IP pinning is a possible
+  future hardening follow-up.
+- **Face clustering scope deletion is global for candidate clusters:**
+  `cluster_faces` deletes all `status='candidate'` clusters/members before
+  inserting a new scoped run (ledger-deferred); confirmed/ignored clusters and
+  members are protected and never deleted, but a scoped event/workspace rerun
+  can clear candidates from another scope until that scope reruns. Run global
+  clustering after scoped runs or plan a scoped candidate ownership change.
+- **Action prompt version fixed:** only `v1` is implemented; updating prompt
+  wording/contract requires a code release and a new supported version, not a
+  runtime config change.
+- **Restore smoke DEFINER normalization boundary:** `restore_smoke.sh` strips
+  DEFINER clauses for the restricted temp user using quote/comment-aware awk
+  stream normalization and requires `awk`; server settings that disallow
+  routine/trigger/event creation under the current definer (for example
+  binary-log `log_bin_trust_function_creators=0`) remain an environment
+  boundary to validate/record during the restore drill without granting
+  SUPER.
+- **Ollama image tag:** the optional local profile defaults to
+  `ollama/ollama:latest`; pin a tested digest/tag for production pilot hosts
+  before relying on reproducibility.
+
+## 17. Verification commands in this repository
 
 ```bash
 ./scripts/check_all.sh          # PHP suite, worker pytest, frontend tests/tsc/build, e2e smoke

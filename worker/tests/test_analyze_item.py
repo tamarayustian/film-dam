@@ -424,7 +424,11 @@ def test_queue_retry_increments_attempts_and_sets_backoff_available_at():
     assert claimed["status"] == "running"
     assert claimed["attempts"] == 1
     assert claimed["locked_by"] == "worker-1"
-    claim_sql = fake.queries[0][0].lower()
+    claim_sql = next(
+        sql.lower()
+        for sql, _params in fake.queries
+        if "from hmcc_job" in sql.lower() and "for update skip locked" in sql.lower()
+    )
     assert "for update skip locked" in claim_sql
     assert "status = 'queued'" in claim_sql
     assert "attempts = attempts + 1" in " ".join(q[0].lower() for q in fake.queries)
@@ -593,3 +597,55 @@ def test_main_module_imports_and_registry():
         "cluster_faces",
         "suggest_actions",
     }
+
+
+# ---------------------------------------------------------------------------
+# Batch lifecycle coordination (closed batch -> ready when last item ready)
+# ---------------------------------------------------------------------------
+def test_analyze_item_promotes_closed_batch_when_no_pending_items(
+    local_layout, temp_media
+):
+    src = make_jpeg(temp_media / "photo.jpg", exif_datetime="2026:04:05 16:20:25")
+    ref = 60
+    local_layout.original_path(ref, "jpg").write_bytes(src.read_bytes())
+    local_layout.preview_path(ref, "scr", "jpg").write_bytes(src.read_bytes())
+
+    row = item_row(resource_id=ref, event_id=88, batch_id=19)
+    result, update, flags_json, conn = run_process(local_layout, ext="jpg", row=row)
+    assert update["analysis_state"] == "ready"
+    assert len(conn.batch_updates) == 1
+    sql, params = conn.batch_updates[0]
+    low = " ".join(sql.lower().split())
+    assert params == (19,)
+    assert low.startswith("update hmcc_batch b set b.status = 'ready'")
+    assert "b.analyzed_at = coalesce(b.analyzed_at, now())" in low
+    assert "b.upload_closed_at is not null" in low
+    assert "b.status in ('analyzing','uploading')" in low
+    assert "pending_item.analysis_state = 'pending'" in low
+    assert "not exists" in low
+    # Batch update is part of the same transaction after the item update.
+    update_queries = [
+        (sql, params)
+        for sql, params in conn.queries
+        if "update hmcc_item set captured_at" in " ".join(sql.lower().split())
+        or "update hmcc_batch" in " ".join(sql.lower().split())
+    ]
+    assert len(update_queries) == 2
+    assert "update hmcc_item" in update_queries[0][0].lower()
+    assert "update hmcc_batch" in update_queries[1][0].lower()
+    assert result["batch_id"] == 19
+
+
+def test_analyze_item_failed_item_still_runs_batch_promotion_check(
+    local_layout, temp_media
+):
+    src = make_jpeg(temp_media / "photo.jpg", exif_datetime=None)
+    ref = 61
+    local_layout.original_path(ref, "jpg").write_bytes(src.read_bytes())
+    local_layout.preview_path(ref, "scr", "jpg").write_bytes(src.read_bytes())
+
+    row = item_row(resource_id=ref, event_id=89, batch_id=20)
+    result, update, _, conn = run_process(local_layout, ext="jpg", row=row)
+    assert update["analysis_state"] == "failed"
+    assert len(conn.batch_updates) == 1
+    assert conn.batch_updates[0][1] == (20,)

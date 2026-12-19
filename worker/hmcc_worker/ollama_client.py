@@ -14,8 +14,10 @@ Privacy gate (fail-closed):
 * Hostnames are resolved with ``socket.getaddrinfo`` (injectable for tests)
   and EVERY resolved address must be loopback/private or explicitly
   allowlisted; resolution failure or any public resolved address is rejected.
-* Requests use a private opener with environment proxies disabled and HTTP
-  redirects rejected (never followed).
+* Requests use a private opener with environment proxies disabled, HTTP
+  redirects rejected (never followed) and TLS verification enabled (shared
+  fail-closed gate in ``local_http.py``; DNS-rebinding/TOCTOU residual is
+  documented there and in the operations runbook / STORAGE_GATE).
 
 Transport/HTTP/JSON-envelope failures raise ``OllamaError`` (transient, so
 the queue retries). Configuration/privacy violations raise ``ActionConfigError``
@@ -24,92 +26,24 @@ before any network call is attempted.
 from __future__ import annotations
 
 import base64
-import ipaddress
 import json
-import re
-import socket
 from typing import Any, Callable, Iterable
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlparse
-from urllib.request import (
-    HTTPRedirectHandler,
-    ProxyHandler,
-    Request,
-    build_opener,
+from urllib.request import Request
+
+from .local_http import (
+    LocalEndpointError,
+    build_safe_opener as _shared_safe_opener,
+    validate_local_endpoint,
 )
 
-_ALLOWED_V4_NETWORKS = (
-    ipaddress.ip_network("127.0.0.0/8"),
-    ipaddress.ip_network("10.0.0.0/8"),
-    ipaddress.ip_network("172.16.0.0/12"),
-    ipaddress.ip_network("192.168.0.0/16"),
-    ipaddress.ip_network("169.254.0.0/16"),
-)
-_ALLOWED_V6_NETWORKS = (
-    ipaddress.ip_network("::1/128"),
-    ipaddress.ip_network("fc00::/7"),
-    ipaddress.ip_network("fe80::/10"),
-)
-_AMBIGUOUS_LABEL_RE = re.compile(r"^(?:[0-9]+|0x[0-9a-f]+)$", re.IGNORECASE)
 
-
-class ActionConfigError(ValueError):
+class ActionConfigError(LocalEndpointError):
     """Action worker configuration/privacy validation failure."""
 
 
 class OllamaError(RuntimeError):
     """Local Ollama transport/HTTP/response failure (transient -> retry)."""
-
-
-class _NoRedirectHandler(HTTPRedirectHandler):
-    """Reject every HTTP redirect instead of following it."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise OllamaError(
-            f"Ollama endpoint returned a redirect (HTTP {code}); redirects are disabled"
-        )
-
-
-def _build_safe_opener():
-    # Explicit empty proxy dict ignores HTTP_PROXY/HTTPS_PROXY/ALL_PROXY env vars.
-    return build_opener(ProxyHandler({}), _NoRedirectHandler()).open
-
-
-def _default_resolver(host: str) -> list[str]:
-    infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
-    addresses: list[str] = []
-    for info in infos:
-        sockaddr = info[4] if len(info) > 4 else None
-        if sockaddr and isinstance(sockaddr[0], str):
-            address = sockaddr[0].split("%", 1)[0]
-            if address not in addresses:
-                addresses.append(address)
-    return addresses
-
-
-def _ip_is_local_private(address: ipaddress._BaseAddress) -> bool:
-    if isinstance(address, ipaddress.IPv4Address):
-        return any(address in net for net in _ALLOWED_V4_NETWORKS)
-    if isinstance(address, ipaddress.IPv6Address):
-        return any(address in net for net in _ALLOWED_V6_NETWORKS)
-    return False
-
-
-def _looks_ambiguous_numeric_host(host: str) -> bool:
-    """True for decimal/octal/hex IP shorthands and numeric-only labels."""
-    lowered = host.lower()
-    if lowered.startswith("0x") or lowered.startswith("0"):
-        # Leading-zero octal IPv4 or 0x-prefixed forms are never valid hostnames.
-        if all(_AMBIGUOUS_LABEL_RE.match(label) for label in lowered.split(".")):
-            return True
-        if lowered.startswith("0x"):
-            return True
-    labels = lowered.split(".")
-    if any(_AMBIGUOUS_LABEL_RE.match(label) for label in labels):
-        # Numeric-only labels and 0x-prefixed hex labels are ambiguous numeric
-        # IPv4 forms (e.g. 2130706433, 127.1, 0177.0.0.1, 0x7f.0.0.1).
-        return True
-    return False
 
 
 def validate_ollama_endpoint(
@@ -125,86 +59,19 @@ def validate_ollama_endpoint(
     ambiguous numeric host forms, public IPs, unresolvable hostnames, or any
     resolved address that is not local/private/allowlisted.
     """
-    if not isinstance(endpoint, str) or not endpoint.strip():
-        raise ActionConfigError("HMCC_OLLAMA_URL is not configured")
-    raw = endpoint.strip()
-    try:
-        parsed = urlparse(raw)
-    except ValueError as exc:
-        raise ActionConfigError(f"invalid Ollama endpoint URL: {raw!r}") from exc
-    if parsed.scheme not in ("http", "https"):
-        raise ActionConfigError("Ollama endpoint must use http:// or https://")
-    if not parsed.hostname:
-        raise ActionConfigError("Ollama endpoint must include a hostname")
-    if parsed.username is not None or parsed.password is not None:
-        raise ActionConfigError("Ollama endpoint must not include credentials")
-    if parsed.query or parsed.fragment:
-        raise ActionConfigError("Ollama endpoint must not include a query or fragment")
-    try:
-        _ = parsed.port
-    except ValueError as exc:
-        raise ActionConfigError(f"invalid Ollama endpoint port: {raw!r}") from exc
+    return validate_local_endpoint(
+        endpoint,
+        service="Ollama",
+        allowed_hosts=allowed_hosts,
+        resolver=resolver,
+        error_cls=ActionConfigError,
+    )
 
-    allow = {str(host).strip().lower() for host in allowed_hosts if str(host).strip()}
-    host = parsed.hostname.lower().rstrip(".")
-    if not host:
-        raise ActionConfigError("Ollama endpoint hostname is empty")
 
-    # 1. Strict standard IP literal gate (loopback/private only, or explicit
-    #    allowlist entry). Non-canonical numeric forms fail ip_address().
-    try:
-        address = ipaddress.ip_address(host)
-    except ValueError:
-        address = None
-    if address is not None:
-        if _ip_is_local_private(address) or host in allow:
-            return raw.rstrip("/")
-        raise ActionConfigError(
-            f"Ollama endpoint host {host!r} is not a local/private address"
-        )
-
-    # 2. Reject ambiguous/numeric host forms BEFORE resolution.
-    if ":" in host or "%" in host or any(ch.isspace() for ch in host):
-        raise ActionConfigError(f"invalid Ollama endpoint host: {host!r}")
-    if _looks_ambiguous_numeric_host(host):
-        raise ActionConfigError(
-            f"ambiguous numeric Ollama endpoint host {host!r} is not allowed"
-        )
-
-    # 3. Resolve hostname and require ALL addresses to be local/private or
-    #    explicitly allowlisted (hostname or resolved IP entry).
-    resolve_fn = resolver or _default_resolver
-    try:
-        resolved = resolve_fn(host)
-    except Exception as exc:
-        raise ActionConfigError(
-            f"could not resolve Ollama endpoint host {host!r}: {exc}"
-        ) from exc
-    addresses = list(resolved) if resolved is not None else []
-    if not addresses:
-        raise ActionConfigError(
-            f"Ollama endpoint host {host!r} did not resolve to any address"
-        )
-    host_allowlisted = host in allow
-    for raw_address in addresses:
-        address_text = str(raw_address).strip().split("%", 1)[0]
-        try:
-            resolved_address = ipaddress.ip_address(address_text)
-        except ValueError as exc:
-            raise ActionConfigError(
-                f"Ollama endpoint host {host!r} resolved to invalid address {raw_address!r}"
-            ) from exc
-        if (
-            _ip_is_local_private(resolved_address)
-            or host_allowlisted
-            or address_text in allow
-        ):
-            continue
-        raise ActionConfigError(
-            f"Ollama endpoint host {host!r} resolves to non-local/private address "
-            f"{address_text}"
-        )
-    return raw.rstrip("/")
+def _build_safe_opener():
+    # Shared opener: empty proxy dict ignores HTTP_PROXY/HTTPS_PROXY/ALL_PROXY
+    # env vars, redirects are rejected, and TLS verification stays enabled.
+    return _shared_safe_opener(service="Ollama", redirect_error=OllamaError)
 
 
 class OllamaClient:

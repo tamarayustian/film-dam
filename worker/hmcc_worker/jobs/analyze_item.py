@@ -8,6 +8,7 @@ and ``review_state`` is never touched.
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -31,6 +32,15 @@ RAW_EXTENSIONS = {
     "arw", "cr2", "cr3", "nef", "dng", "raf", "rw2", "orf", "pef", "srw", "raw",
 }
 IMAGE_EXTENSIONS = {"jpg", "jpeg", "heic", "heif", "png", "tif", "tiff"} | RAW_EXTENSIONS
+COPY_CHUNK_SIZE = 1024 * 1024
+
+
+class OriginalMaterializationError(RuntimeError):
+    """Permanent local copy/materialization failure (size/disk limit)."""
+
+    def __init__(self, reason: str, message: str):
+        super().__init__(message)
+        self.reason = reason
 
 # Documented fallback tags for photo capture time. mtime/upload time is never used.
 EXIF_PRIMARY_TAG = "DateTimeOriginal"
@@ -493,6 +503,17 @@ UPDATE_ITEM_SQL = (
     "time_source = %s, flags_json = %s, analysis_state = %s, "
     "analysis_error = %s, updated_at = NOW() WHERE id = %s"
 )
+COMPLETE_BATCH_IF_ANALYZED_SQL = (
+    "UPDATE hmcc_batch b SET b.status = 'ready', "
+    "b.analyzed_at = COALESCE(b.analyzed_at, NOW()), b.updated_at = NOW() "
+    "WHERE b.id = %s AND b.upload_closed_at IS NOT NULL "
+    "AND b.status IN ('analyzing','uploading') "
+    "AND NOT EXISTS ("
+    "SELECT 1 FROM hmcc_item pending_item "
+    "WHERE pending_item.batch_id = b.id "
+    "AND pending_item.analysis_state = 'pending'"
+    ")"
+)
 
 
 def _extension_for(row: dict[str, Any]) -> str:
@@ -521,14 +542,51 @@ def _media_kind(ext: str) -> str:
 
 
 def _materialize_original(ctx, resource_id: int, ext: str) -> tuple[Path, bool]:
-    """Copy a read-only original stream into a private temp file."""
+    """Stream-copy a read-only original into a private temp file in chunks.
+
+    Never loads the whole object into memory (safe for large originals from
+    S3). Enforces optional ``HMCC_MAX_ORIGINAL_BYTES`` and turns disk/size
+    failures into ``OriginalMaterializationError`` while always cleaning up
+    the partial temp file.
+    """
+    max_bytes = int(getattr(ctx.config, "max_original_bytes", 0) or 0)
     fd, tmp_name = tempfile.mkstemp(prefix="hmcc-original-", suffix=f".{ext or 'bin'}")
     os.close(fd)
     tmp_path = Path(tmp_name)
+    total = 0
     try:
         with ctx.storage.open_original(resource_id) as source:
             with open(tmp_path, "wb") as dest:
-                shutil.copyfileobj(source, dest)
+                while True:
+                    chunk = source.read(COPY_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if max_bytes > 0 and total > max_bytes:
+                        raise OriginalMaterializationError(
+                            "original_too_large",
+                            f"original exceeds HMCC_MAX_ORIGINAL_BYTES ({max_bytes})",
+                        )
+                    try:
+                        dest.write(chunk)
+                    except OSError as exc:
+                        if exc.errno in (errno.ENOSPC, errno.EDQUOT, errno.EFBIG):
+                            raise OriginalMaterializationError(
+                                "original_write_failed",
+                                f"could not write original to scratch: {exc}",
+                            ) from exc
+                        raise
+    except OriginalMaterializationError:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    except OSError as exc:
+        tmp_path.unlink(missing_ok=True)
+        if exc.errno in (errno.ENOSPC, errno.EDQUOT, errno.EFBIG):
+            raise OriginalMaterializationError(
+                "original_write_failed",
+                f"could not write original to scratch: {exc}",
+            ) from exc
+        raise
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
@@ -540,6 +598,16 @@ def _decode_preview_bytes(data: bytes) -> np.ndarray | None:
         return None
     arr = np.frombuffer(data, dtype=np.uint8)
     image = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if image is None or image.size == 0:
+        return None
+    return image
+
+
+def _decode_image_path(path: Path) -> np.ndarray | None:
+    try:
+        image = cv2.imread(str(path), cv2.IMREAD_COLOR)
+    except Exception:
+        return None
     if image is None or image.size == 0:
         return None
     return image
@@ -612,6 +680,10 @@ def process(job: dict[str, Any], ctx: Any) -> dict[str, Any]:
             if kind == "video":
                 try:
                     temp_path, _ = _materialize_original(ctx, resource_id, ext)
+                except OriginalMaterializationError as exc:
+                    flags.extend(["original_unavailable", exc.reason])
+                    errors.append("original_unavailable")
+                    temp_path = None
                 except Exception:
                     flags.append("original_unavailable")
                     errors.append("original_unavailable")
@@ -653,6 +725,10 @@ def process(job: dict[str, Any], ctx: Any) -> dict[str, Any]:
                 # raw sensor data).
                 try:
                     temp_path, _ = _materialize_original(ctx, resource_id, ext)
+                except OriginalMaterializationError as exc:
+                    flags.extend(["original_unavailable", exc.reason])
+                    errors.append("original_unavailable")
+                    temp_path = None
                 except Exception:
                     flags.append("original_unavailable")
                     errors.append("original_unavailable")
@@ -702,7 +778,7 @@ def process(job: dict[str, Any], ctx: Any) -> dict[str, Any]:
                     and temp_path.is_file()
                 ):
                     try:
-                        image = _decode_preview_bytes(temp_path.read_bytes())
+                        image = _decode_image_path(temp_path)
                     except Exception:
                         image = None
                 if image is None:
@@ -771,6 +847,11 @@ def process(job: dict[str, Any], ctx: Any) -> dict[str, Any]:
                 item_pk,
             ),
         )
+        # Coordinate with Uploader::closeBatch: if the batch upload is already
+        # closed (status analyzing/uploading) and this update removed the last
+        # pending item, promote the batch to ready/analyzed in the same
+        # transaction. Never override ready/in_review/reviewed/void.
+        cursor.execute(COMPLETE_BATCH_IF_ANALYZED_SQL, (batch_id,))
 
         group_dedupe_key = None
         if analysis_state == "ready":

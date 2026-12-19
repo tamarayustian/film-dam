@@ -548,7 +548,9 @@ from `HMCC_FILESTORE_PATH` (read-only mount of DO block volume) / `HMCC_FILESTOR
 only where the chosen W-option provides that local preview access; W2/W3/W4 require
 the corresponding adaptation. The worker uses boto3 (`boto3==1.35.76` in the worker
 image; no external AI). `hmcc_worker/storage.py` `S3Storage.open_original(resource_id)`
-reads the original; `preview_path()` resolves previews from local filestore.
+returns a streaming read-only body (callers copy it in chunks to the writable
+scratch volume at `TMPDIR`, e.g. `/scratch`; optional `HMCC_MAX_ORIGINAL_BYTES`
+caps size); `preview_path()` resolves previews from local filestore.
 
 **Important staging checks/risks to settle in this step:**
 
@@ -574,6 +576,26 @@ reads the original; `preview_path()` resolves previews from local filestore.
   (for example `--timeout 300`) when checking large originals. Review the Wasabi
   policy. Optionally, verify boto3 `put_object`/`delete_object` against a random
   `hmcc-storage-gate/` probe key raise AccessDenied — never delete an existing object.
+- **Worker streaming/scratch capacity:** `S3Storage.open_original()` returns a
+  streaming body and callers stream-copy originals in 1 MiB chunks into
+  `TMPDIR` (compose mounts writable named volume `/scratch`; rootfs stays
+  read-only). During staging verify large-original analysis does not buffer the
+  whole original in RAM, `HMCC_MAX_ORIGINAL_BYTES` size failures surface as a
+  clear permanent item failure/skip with temp cleanup, `/scratch` has adequate
+  space for largest original/video + frames, and disk-full/timeouts are
+  recovered by job timeout/stale reclaim.
+- **Local endpoint privacy gate + DNS rebinding residual:** CLIP/faces/Ollama
+  URLs are validated fail-closed: ambiguous numeric/hex/octal hosts rejected
+  before DNS, every resolved address must be loopback/private or explicitly
+  allowlisted, credentials/query/fragment rejected, environment proxies
+  disabled, HTTP redirects rejected and TLS certificate verification enabled.
+  **Residual TOCTOU/DNS-rebinding risk:** validation resolves the hostname and
+  urllib resolves it again at connect time; a compromised/malicious DNS server
+  could switch from a private to a public address between those steps. This is
+  not fully pinned in this release: keep sidecar/Ollama names inside private
+  Docker/private networks, avoid untrusted DNS for allowlisted hostnames and
+  record the outbound-connection check in Step J (J1). IP pinning while
+  preserving Host/TLS semantics is a future hardening follow-up.
 
 ### 8.3 Worker smoke test and media analysis
 
@@ -889,10 +911,15 @@ large-upload path works, gate FAILS / STOP until resolved.
 
 ## 13. Step J — Security, privacy, compliance, errors and rollback gates
 
-- [ ] **No external AI:** verify worker env/`HMCC_OLLAMA_ALLOWED_HOSTS` only local/
-      private hosts; inspect staging outbound connections/logs during analysis (no
-      OpenAI/Workers AI/external LLM calls); no API keys for external AI in configs;
-      previews/frames stay within staging infrastructure; record evidence.
+- [ ] **No external AI + endpoint privacy gate:** verify worker env
+      `HMCC_OLLAMA_ALLOWED_HOSTS`/`HMCC_CLIP_ALLOWED_HOSTS`/`HMCC_FACES_ALLOWED_HOSTS`
+      and URLs point only to local/private hosts (fail-closed validation rejects
+      public/ambiguous endpoints, proxies and redirects; TLS verified); inspect
+      staging outbound connections/logs during analysis (no OpenAI/Workers
+      AI/external LLM calls); record the documented DNS-rebinding/TOCTOU residual
+      and that service names use private networks/untrusted DNS is not used; no
+      API keys for external AI in configs; previews/frames stay within staging
+      infrastructure; record evidence.
 - [ ] **Worker read-only:** validator `--read-only` PASS including PUT/DELETE 403
       probes; Wasabi key policy limited to ListBucket/GetObject; app key separate;
       backup key separate/read-only; record key IDs (never secrets).

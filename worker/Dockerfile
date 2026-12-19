@@ -12,7 +12,8 @@ RUN apt-get update \
         libglib2.0-0 \
         libgomp1 \
         ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /scratch
 
 WORKDIR /app
 

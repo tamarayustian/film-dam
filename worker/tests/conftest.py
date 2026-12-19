@@ -159,6 +159,7 @@ class FakeConnection:
         self.rollbacks = 0
         self.transactions = 0
         self.item_updates: list[dict] = []
+        self.batch_updates: list[tuple[str, object]] = []
         self.job_upserts: list[dict] = []
 
     def cursor(self, dictionary: bool = False):
@@ -199,6 +200,9 @@ class FakeConnection:
             self.item_updates.append(values)
             if self.item is not None:
                 self.item.update({k: v for k, v in values.items() if k != "id"})
+            return []
+        if low.startswith("update hmcc_batch"):
+            self.batch_updates.append((norm, params))
             return []
         if low.startswith("insert into hmcc_job"):
             self.job_upserts.append({"sql": norm, "params": params})

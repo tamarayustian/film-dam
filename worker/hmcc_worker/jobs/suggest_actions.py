@@ -217,11 +217,22 @@ def _photo_image_bytes(ctx: Any, resource_id: int, ext: str) -> bytes | None:
         if image is not None:
             break
     if image is None and ext in JPEG_EXTENSIONS:
+        temp_path: Path | None = None
         try:
-            with ctx.storage.open_original(resource_id) as handle:
-                image = _decode_jpeg_bytes(handle.read())
+            temp_path, _ = analyze_item._materialize_original(
+                ctx, resource_id, ext
+            )
+            decoded = cv2.imread(str(temp_path), cv2.IMREAD_COLOR)
+            if decoded is not None and getattr(decoded, "size", 0) > 0:
+                image = decoded
         except Exception:
             image = None
+        finally:
+            if temp_path is not None:
+                try:
+                    temp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
     if image is None or getattr(image, "size", 0) == 0:
         return None
     return _encode_jpeg(_downscale(image))
@@ -283,12 +294,15 @@ def _frame_times(duration: float, max_frames: int) -> list[float]:
 
 
 def _configured_hidden_collection_ids(cursor: Any) -> list[int]:
-    """Read configured hidden collection IDs from hmcc_workspace plugin config."""
-    try:
-        cursor.execute(LOAD_PLUGIN_CONFIG_SQL)
-        row = cursor.fetchone()
-    except Exception:
-        return []
+    """Read configured hidden collection IDs from hmcc_workspace plugin config.
+
+    Database/query errors propagate (fail-closed) instead of silently treating
+    the configured hidden collections as absent; malformed/partial config
+    values are ignored safely because the canonical ``_Review``/``_Quarantine``
+    hidden collections are always checked separately.
+    """
+    cursor.execute(LOAD_PLUGIN_CONFIG_SQL)
+    row = cursor.fetchone()
     if not row:
         return []
     raw = row.get("config_json") if isinstance(row, dict) else None

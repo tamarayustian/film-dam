@@ -22,8 +22,11 @@ services:
     restart: unless-stopped
     init: true
     read_only: true
+    # Writable scratch volume for materialized originals/frames (not a small
+    # tmpfs); size the host Docker volume for the largest original/video plus
+    # working frames. /tmp remains a small tmpfs for minor tool temp usage.
     tmpfs:
-      - /tmp:size=512m,mode=1777
+      - /tmp:size=64m,mode=1777
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -32,6 +35,7 @@ services:
     environment:
       PYTHONDONTWRITEBYTECODE: "1"
       PYTHONUNBUFFERED: "1"
+      TMPDIR: /scratch
       HMCC_DB_HOST: ${HMCC_DB_HOST:-db}
       HMCC_DB_PORT: ${HMCC_DB_PORT:-3306}
       HMCC_DB_NAME: ${HMCC_DB_NAME:-resourcespace}
@@ -48,10 +52,15 @@ services:
       HMCC_WORKER_ID: ${HMCC_WORKER_ID:-}
       HMCC_WORKER_POLL_SECONDS: ${HMCC_WORKER_POLL_SECONDS:-2}
       HMCC_RETRY_BACKOFF_SECONDS: ${HMCC_RETRY_BACKOFF_SECONDS:-60,300,1800}
+      HMCC_JOB_STALE_SECONDS: ${HMCC_JOB_STALE_SECONDS:-1800}
+      HMCC_JOB_TIMEOUT_S: ${HMCC_JOB_TIMEOUT_S:-900}
+      HMCC_MAX_ORIGINAL_BYTES: ${HMCC_MAX_ORIGINAL_BYTES:-0}
       HMCC_CLIP_URL: ${HMCC_CLIP_URL:-http://clip:8000}
       HMCC_CLIP_TIMEOUT_S: ${HMCC_CLIP_TIMEOUT_S:-30}
+      HMCC_CLIP_ALLOWED_HOSTS: ${HMCC_CLIP_ALLOWED_HOSTS:-}
       HMCC_FACES_URL: ${HMCC_FACES_URL:-http://faces:8001}
       HMCC_FACES_TIMEOUT_S: ${HMCC_FACES_TIMEOUT_S:-30}
+      HMCC_FACES_ALLOWED_HOSTS: ${HMCC_FACES_ALLOWED_HOSTS:-}
       HMCC_OLLAMA_URL: ${HMCC_OLLAMA_URL:-http://ollama:11434}
       HMCC_OLLAMA_ALLOWED_HOSTS: ${HMCC_OLLAMA_ALLOWED_HOSTS:-ollama}
       HMCC_ACTION_MODEL: ${HMCC_ACTION_MODEL:-}
@@ -85,6 +94,9 @@ services:
         source: ${HMCC_FILESTORE_PATH:-/srv/resourcespace/filestore}
         target: /var/www/resourcespace/filestore
         read_only: true
+      - type: volume
+        source: worker_scratch
+        target: /scratch
     networks:
       - rs-internal
       - ollama-internal
@@ -138,6 +150,8 @@ services:
 volumes:
   ollama_models:
     name: ${HMCC_OLLAMA_VOLUME:-hmcc_ollama_models}
+  worker_scratch:
+    name: ${HMCC_WORKER_SCRATCH_VOLUME:-hmcc_worker_scratch}
 
 networks:
   # Existing private network of the ResourceSpace production stack (DB, app,

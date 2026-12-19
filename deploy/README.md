@@ -133,12 +133,28 @@ Key compose properties:
 - **No published ports.** `hmcc-worker` exposes no HTTP endpoint and is only
   attached to the private `rs-internal` (existing ResourceSpace DB/sidecar
   network) and `ollama-internal` networks.
-- **Read-only inputs.** Filestore is a read-only bind mount (`:ro`) where the
-  approved Step E placement gives the worker local preview access; worker
-  root filesystem is read-only with a `/tmp` tmpfs; S3 credentials must be
-  read-only Wasabi keys for the originals bucket. The compose file's local
-  filestore bind mount does not make the app droplet's single-attach block
-  volume available on a separate worker droplet; see the placement gate above.
+- **Read-only inputs + scratch volume.** Filestore is a read-only bind mount
+  (`:ro`) where the approved Step E placement gives the worker local preview
+  access; worker root filesystem is read-only with a small `/tmp` tmpfs. A
+  writable named volume `worker_scratch` is mounted at `/scratch` with
+  `TMPDIR=/scratch` for streamed originals and temporary video frames — size it
+  for the largest original/video plus working frames (for example 50–100 GB on
+  the app host, monitored; do not use a tiny tmpfs). Optional
+  `HMCC_MAX_ORIGINAL_BYTES` caps original download/copy size (0 = unlimited).
+  S3 credentials must be read-only Wasabi keys for the originals bucket. The
+  compose file's local filestore bind mount does not make the app droplet's
+  single-attach block volume available on a separate worker droplet; see the
+  placement gate above.
+- **Worker env only.** The Python worker reads `HMCC_*` environment variables
+  defined in this compose overlay (DB/filestore/S3, CLI `HMCC_CLIP_*`,
+  `HMCC_FACES_*`, `HMCC_OLLAMA_*`, `HMCC_ACTION_*`, `HMCC_DUP_*`/QC/face
+  thresholds, `HMCC_WORKER_POLL_SECONDS`, `HMCC_RETRY_BACKOFF_SECONDS`,
+  `HMCC_JOB_STALE_SECONDS` default 1800, `HMCC_JOB_TIMEOUT_S` default 900,
+  `HMCC_MAX_ORIGINAL_BYTES`), not plugin DB config; recreate the worker after
+  changing `deploy/.env`. Stale running jobs are reclaimed/failed after
+  `HMCC_JOB_STALE_SECONDS`, jobs exceeding the per-job timeout fail and retry,
+  and reruns requested while a dedupe job is running are coalesced into a fresh
+  requeue when it finishes.
 - **Limits/logging.** CPU/memory limits, `cap_drop: ALL`, and JSON log
   rotation are configured in the compose file; tune via `.env`.
 - **Optional local Ollama:** the `ollama` service is behind the
@@ -148,7 +164,14 @@ Key compose properties:
   In the locked production architecture Ollama runs on the separate internal
   4 vCPU / 32 GB CPU droplet; point `HMCC_OLLAMA_URL` at its private address
   and list that host in `HMCC_OLLAMA_ALLOWED_HOSTS`. Only local/private
-  endpoints are accepted by the worker's privacy gate.
+  endpoints are accepted by the worker's privacy gate for Ollama, CLIP and
+  faces (ambiguous numeric hosts rejected, all resolved IPs must be
+  local/private/allowlisted, env proxies disabled, redirects rejected, TLS
+  verified). Residual DNS rebinding/TOCTOU (validation resolution vs connect
+  resolution) is documented in `docs/operations-runbook.md` Section 16 and
+  `STORAGE_GATE.md`; keep service names on private networks and do not use
+  untrusted DNS. The optional Ollama image defaults to `latest`; pin a tested
+  tag/digest for a production pilot.
 
 ## Local Ollama model configuration
 
@@ -156,13 +179,15 @@ Key compose properties:
   (`docker exec hmcc-ollama ollama pull <model>` for the optional single-host
   profile, or on the separate worker host). Set `HMCC_ACTION_MODEL` to that
   model name in `deploy/.env`.
-- `HMCC_ACTION_PROMPT_VERSION` is a fixed prompt version string (default
-  `v1`). Prompt JSON template/schema lives in the worker
-  (`hmcc_worker/actions.py` / `action_labels.py`); the model must return
-  strict JSON matching the ten fixed labels (`smiling`, `praying`, `laughing`,
-  `communion`, `running`, `preaching`, `baptism`, `worship`, `talking`,
-  `chatting`). Invalid output is discarded; suggestions remain `pending` until
-  a human approves or rejects them.
+- `HMCC_ACTION_PROMPT_VERSION` only supports `v1`; any other value fails
+  `suggest_actions` jobs closed with a configuration error. Prompt JSON
+  template/schema lives in the worker (`hmcc_worker/actions.py` /
+  `action_labels.py`); the model must return strict JSON matching the ten fixed
+  labels (`smiling`, `praying`, `laughing`, `communion`, `running`,
+  `preaching`, `baptism`, `worship`, `talking`, `chatting`). Invalid output is
+  discarded; suggestions remain `pending` until a human approves or rejects
+  them. Changing prompt version requires a code release; changing model is an
+  env change (`HMCC_ACTION_MODEL`) and worker recreate.
 - Never configure an external AI URL or API key; `HMCC_OLLAMA_ALLOWED_HOSTS`
   must contain only local/private hostnames.
 
@@ -202,8 +227,10 @@ Before pointing production at the final 12 TB originals bucket:
 
 `scripts/hmcc_cron.php` runs inside the ResourceSpace container with the
 plugin installed at `/var/www/resourcespace/plugins/hmcc_workspace`. It uses
-the ResourceSpace admin context (`HMCC_CRON_USER`, default user ref `1`) and
-runs `Hmcc\Review\Quarantine::purgeExpired()`.
+the ResourceSpace admin context (`HMCC_CRON_USER`, default first admin-group
+user by ref, else user ref `1`) and runs
+`Hmcc\Review\Quarantine::purgeExpired()`. The script is CLI-only
+(`PHP_SAPI === 'cli'` guard).
 
 Recommended host crontab (daily quarantine purge; safe to run more often):
 
@@ -300,7 +327,13 @@ EXPECTED_RESOURCE_COUNT=334 /srv/hmcc/scripts/restore_smoke.sh /var/backups/hmcc
   preflight-rejects multi-database/privilege/file-write statements, creates a
   random temporary MySQL user granted privileges only on that temp database,
   imports with `mysql --one-database`, verifies as that restricted user, and
-  always drops the temporary user and database in a trap.
+  always drops the temporary user and database in a trap. Because dumps
+  include routines/events/triggers/views, the script normalizes `DEFINER=...`
+  clauses after preflight with a quote/comment-aware `awk` stream filter so
+  the restricted temp user creates those objects under its own definer
+  without SUPER/global privileges; string data is not modified. Keep
+  `scripts/strip_definers.awk` beside `scripts/restore_smoke.sh`. See the
+  runbook for the binary-log server-setting boundary.
 
 ## Monitoring, logs and secrets rotation
 

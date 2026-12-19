@@ -898,6 +898,36 @@ def test_malformed_face_service_response_raises_and_writes_nothing(
     assert conn.write_queries() == []
 
 
+@pytest.mark.parametrize(
+    "overrides,reason",
+    [
+        ({"event_status": "cancelled"}, "event_cancelled"),
+        ({"batch_status": "void"}, "batch_void"),
+        ({"review_state": "pending"}, "not_accepted"),
+    ],
+)
+def test_item_status_guards_skip_without_writes(
+    tmp_path, layout, face_service, overrides, reason
+):
+    from hmcc_worker.jobs import detect_faces_item
+
+    make_jpeg(layout.preview_path(110, "scr"), width=1200, height=800)
+    row = item_row(resource_id=110, item_id=10)
+    row.update(overrides)
+    conn = FakeDetectConnection(
+        items=[row],
+        resources={110: {"file_extension": "jpg", "archive": 0}},
+    )
+    ctx = make_ctx(conn, layout, ext="jpg", faces_url=face_service.url)
+    result = run_detect(ctx, resource_id=110, item_id=10)
+    assert result["skipped"] is True
+    assert result["skip_reason"] == reason
+    assert conn.observations == []
+    assert conn.job_upserts == []
+    assert conn.write_queries() == []
+    assert face_service.requests == []
+
+
 def test_config_face_defaults_and_env_parsing():
     from hmcc_worker.config import Config
 
@@ -917,6 +947,7 @@ def test_config_face_defaults_and_env_parsing():
             "HMCC_MIN_FACE_DET_SCORE": "0.7",
             "HMCC_MIN_FACE_BBOX_PX": "64",
             "HMCC_FACE_CLUSTER_THRESHOLD": "0.68",
+            "HMCC_FACES_ALLOWED_HOSTS": "faces.local, GPU.example",
         }
     )
     assert cfg.faces_url == "http://127.0.0.1:9999"
@@ -925,3 +956,4 @@ def test_config_face_defaults_and_env_parsing():
     assert cfg.min_face_det_score == 0.7
     assert cfg.min_face_bbox_px == 64
     assert cfg.face_cluster_threshold == 0.68
+    assert cfg.faces_allowed_hosts == ("faces.local", "gpu.example")

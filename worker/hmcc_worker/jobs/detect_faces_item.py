@@ -51,15 +51,16 @@ import subprocess
 import tempfile
 import uuid
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Iterable, Mapping
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import Request
 
 import cv2
 import numpy as np
 
 from .. import queue
 from ..face_math import EMBEDDING_DIM, decode_embedding, embedding_blob, normalize_embedding
+from ..local_http import build_safe_opener, validate_local_endpoint
 
 OFFICIAL_MODEL = "official:insightface"
 LOCAL_MODEL = "local:insightface"
@@ -152,11 +153,23 @@ def request_extract_faces(
     faces_url: str,
     timeout: float = 30.0,
     filename: str = "image.jpg",
+    allowed_hosts: Iterable[str] = (),
+    resolver: Callable[[str], Iterable[str]] | None = None,
+    opener: Callable[..., Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """POST an image to the configured local faces service ``/extract_faces``."""
+    """POST an image to the configured local faces service ``/extract_faces``.
+
+    The endpoint is fail-closed validated (local/private host only; see
+    ``local_http``) before any network call. Privacy/config errors raise
+    ``LocalEndpointError`` (non-transient); network/HTTP/response errors raise
+    ``FaceServiceError`` so the queue retries.
+    """
     if not faces_url:
         raise FaceServiceError("faces service URL is not configured")
-    url = faces_url.rstrip("/") + "/extract_faces"
+    endpoint = validate_local_endpoint(
+        faces_url, service="faces", allowed_hosts=allowed_hosts, resolver=resolver
+    )
+    url = endpoint + "/extract_faces"
     boundary = "----hmcc" + uuid.uuid4().hex
     body = b"".join(
         [
@@ -179,8 +192,11 @@ def request_extract_faces(
             "Content-Length": str(len(body)),
         },
     )
+    open_fn = opener or build_safe_opener(
+        service="faces", redirect_error=FaceServiceError
+    )
     try:
-        with urlopen(req, timeout=float(timeout or 30.0)) as response:
+        with open_fn(req, timeout=float(timeout or 30.0)) as response:
             status = int(getattr(response, "status", 200))
             raw = response.read()
     except HTTPError as exc:
@@ -202,9 +218,12 @@ def request_extract_faces(
 LOAD_ITEM_SQL = (
     "SELECT i.id AS item_id, i.id, i.resource_id, i.event_id, i.review_state, "
     "i.quarantined_at, i.original_filename, i.mime, "
+    "b.status AS batch_status, e.status AS event_status, "
     "r.ref AS resource_ref, r.file_extension AS resource_extension, "
     "r.archive AS resource_archive "
     "FROM hmcc_item i LEFT JOIN resource r ON r.ref = i.resource_id "
+    "LEFT JOIN hmcc_batch b ON b.id = i.batch_id "
+    "LEFT JOIN hmcc_event e ON e.id = i.event_id "
     "WHERE i.resource_id = %s"
 )
 LOAD_OFFICIAL_FACES_SQL = (
@@ -301,15 +320,23 @@ def _photo_image_bytes(ctx: Any, resource_id: int, ext: str) -> bytes | None:
     except Exception:
         image = None
     if image is None and ext in ("jpg", "jpeg"):
+        temp_path: Path | None = None
         try:
-            with ctx.storage.open_original(resource_id) as handle:
-                data = handle.read()
-            if data:
-                image = cv2.imdecode(
-                    np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR
-                )
+            analyze_module = _analyze_module()
+            temp_path, _ = analyze_module._materialize_original(
+                ctx, resource_id, ext
+            )
+            decoded = cv2.imread(str(temp_path), cv2.IMREAD_COLOR)
+            if decoded is not None and decoded.size > 0:
+                image = decoded
         except Exception:
             image = None
+        finally:
+            if temp_path is not None:
+                try:
+                    temp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
     if image is None or getattr(image, "size", 0) == 0:
         return None
     max_side = max(1, int(getattr(ctx.config, "preview_max_px", 1600)))
@@ -437,6 +464,12 @@ def process(job: dict[str, Any], ctx: Any) -> dict[str, Any]:
             "quarantined_at"
         ) is not None:
             return skip("rejected_or_quarantined")
+        if str(row.get("event_status") or "") == "cancelled":
+            return skip("event_cancelled")
+        if str(row.get("batch_status") or "") == "void":
+            return skip("batch_void")
+        if str(row.get("review_state") or "") != "keep":
+            return skip("not_accepted")
 
         ext = _extension(row)
         media_kind = _media_kind(ext)
@@ -542,6 +575,9 @@ def process(job: dict[str, Any], ctx: Any) -> dict[str, Any]:
                     faces_url=str(getattr(config, "faces_url", "")),
                     timeout=float(getattr(config, "faces_timeout_s", 30.0) or 30.0),
                     filename=f"resource_{resource_id}.jpg",
+                    allowed_hosts=tuple(
+                        getattr(config, "faces_allowed_hosts", ()) or ()
+                    ),
                 )
                 result["service_faces"] = len(faces)
                 null_keys = {
@@ -604,6 +640,9 @@ def process(job: dict[str, Any], ctx: Any) -> dict[str, Any]:
                     faces_url=str(getattr(config, "faces_url", "")),
                     timeout=float(getattr(config, "faces_timeout_s", 30.0) or 30.0),
                     filename=f"frame_{frame_index:03d}.jpg",
+                    allowed_hosts=tuple(
+                        getattr(config, "faces_allowed_hosts", ()) or ()
+                    ),
                 )
                 result["service_faces"] += len(faces)
                 if faces:

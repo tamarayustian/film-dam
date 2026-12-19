@@ -31,16 +31,23 @@
 #     `mysql --one-database "$TMP_DB"` and a server-side privilege boundary
 #     limited to that temp database, so multi-database or fully-qualified
 #     statements cannot touch production data.
+#   - Dumps include routines/events/triggers/views with DEFINER clauses that a
+#     restricted (non-SUPER) temp user cannot create. After preflight, the SQL
+#     stream is scanned with quote/comment awareness and DEFINER clauses
+#     outside string data are stripped so objects are created as the temp
+#     user. No global privileges are granted; data/string literals are
+#     preserved byte-for-byte.
 #   - Temporary user/password are random and never logged.
 #   - Cleanup drops the temporary database and temporary user in a trap on
 #     every exit path and verifies both are gone.
 set -euo pipefail
 
 SCRIPT_NAME="$(basename "$0")"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BACKUP_FILE="${1:-${BACKUP_FILE:-}}"
 
 usage() {
-    sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
@@ -249,6 +256,18 @@ if [[ -n "$unsafe_hits" ]]; then
     exit 1
 fi
 
+# --- normalize DEFINER clauses for the restricted temp user ----------------
+# The backup dump includes routines/events/triggers/views with DEFINER
+# clauses (e.g. DEFINER=`root`@`localhost`). Creating objects with another
+# definer requires global SUPER/SET_UID, which the temp user must not have.
+# Strip DEFINER=<account> tokens outside strings/ordinary comments (including
+# inside executable versioned comments /*!NNNNN ... */) so MariaDB defaults
+# the definer to the current temp user. String literals/data are untouched.
+command -v awk >/dev/null 2>&1 || die "awk is required to normalize DEFINER clauses for restricted restore"
+[[ -r "$SCRIPT_DIR/strip_definers.awk" ]] || die "missing DEFINER normalizer: $SCRIPT_DIR/strip_definers.awk"
+awk -f "$SCRIPT_DIR/strip_definers.awk" "$TMP_DIR/restore.sql" > "$TMP_DIR/import.sql"
+[[ -s "$TMP_DIR/import.sql" ]] || die "normalized SQL stream is empty"
+
 # Verify admin connection before provisioning; guard against name collision.
 if ! existing="$(admin_query "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name = '$TMP_DB';")"; then
     die "could not connect to database server (mode=$RESTORE_DB_MODE admin user=$DB_ADMIN_USER)"
@@ -278,7 +297,7 @@ if ! admin_query "$provision_sql" >/dev/null 2>"$TMP_DIR/provision.err"; then
 fi
 
 # --- import using restricted temp user, --one-database, privileges only tmp -
-if ! run_restricted_import "$TMP_DB" "$TMP_DIR/restore.sql" 2>"$TMP_DIR/import.err"; then
+if ! run_restricted_import "$TMP_DB" "$TMP_DIR/import.sql" 2>"$TMP_DIR/import.err"; then
     log "ERROR: mysql import into temporary database failed (restricted temp user / --one-database)" >&2
     if [[ -s "$TMP_DIR/import.err" ]]; then
         sed -e "s/$TMP_USER/[temp-user]/g" -e "s/$TMP_USER_PASSWORD/[redacted]/g" "$TMP_DIR/import.err" >&2 || true

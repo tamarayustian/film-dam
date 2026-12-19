@@ -47,14 +47,15 @@ import math
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import Request
 
 import cv2
 import numpy as np
 
 from .. import queue
+from ..local_http import build_safe_opener, validate_local_endpoint
 
 
 def _analyze_module():
@@ -511,11 +512,23 @@ def request_clip_vector(
     clip_url: str,
     timeout: float = 30.0,
     filename: str = "frame.jpg",
+    allowed_hosts: Iterable[str] = (),
+    resolver: Callable[[str], Iterable[str]] | None = None,
+    opener: Callable[..., Any] | None = None,
 ) -> list[float]:
-    """POST an image to the local CLIP service ``/vector`` endpoint."""
+    """POST an image to the local CLIP service ``/vector`` endpoint.
+
+    The endpoint is fail-closed validated (local/private host only; see
+    ``local_http``) before any network call. Privacy/config errors raise
+    ``LocalEndpointError`` (non-transient); network/HTTP/response errors raise
+    ``RuntimeError`` so the queue retries.
+    """
     if not clip_url:
         raise RuntimeError("CLIP service URL is not configured")
-    url = clip_url.rstrip("/") + "/vector"
+    endpoint = validate_local_endpoint(
+        clip_url, service="CLIP", allowed_hosts=allowed_hosts, resolver=resolver
+    )
+    url = endpoint + "/vector"
     boundary = "----hmcc" + uuid.uuid4().hex
     body = b"".join(
         [
@@ -538,8 +551,11 @@ def request_clip_vector(
             "Content-Length": str(len(body)),
         },
     )
+    open_fn = opener or build_safe_opener(
+        service="CLIP", redirect_error=RuntimeError
+    )
     try:
-        with urlopen(req, timeout=float(timeout or 30.0)) as response:
+        with open_fn(req, timeout=float(timeout or 30.0)) as response:
             status = int(getattr(response, "status", 200))
             raw = response.read()
     except HTTPError as exc:
@@ -761,6 +777,7 @@ def _prepare_video_vectors(
             clip_url=str(getattr(config, "clip_url", "")),
             timeout=float(getattr(config, "clip_timeout_s", 30.0) or 30.0),
             filename="frame.jpg",
+            allowed_hosts=tuple(getattr(config, "clip_allowed_hosts", ()) or ()),
         )
         vectors.append(np.asarray(vector, dtype=np.float64))
     if not vectors:
@@ -794,12 +811,17 @@ def _compute_item_hashes(ctx: Any, items: list[dict[str, Any]]) -> dict[int, int
             if image is None:
                 ext = _extension_for_item(item)
                 if ext in ("jpg", "jpeg"):
-                    with ctx.storage.open_original(int(item["resource_id"])) as fh:
-                        data = fh.read()
-                    arr = np.frombuffer(data, dtype=np.uint8)
-                    decoded = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-                    if decoded is not None and decoded.size > 0:
-                        image = decoded
+                    temp_path: Path | None = None
+                    try:
+                        temp_path, _ = _analyze_module()._materialize_original(
+                            ctx, int(item["resource_id"]), ext
+                        )
+                        decoded = _decode_image_file(temp_path)
+                        if decoded is not None and decoded.size > 0:
+                            image = decoded
+                    finally:
+                        if temp_path is not None:
+                            temp_path.unlink(missing_ok=True)
             if image is not None:
                 hashes[item_id] = dhash_from_image(image)
         except Exception:

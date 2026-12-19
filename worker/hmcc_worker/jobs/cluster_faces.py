@@ -17,6 +17,11 @@ clusters, returning zero counts without an empty run concept. ``run_id`` is a
 deterministic content hash of the run scope/config/membership so identical
 reruns are idempotent; cluster rows get auto-increment ids in deterministic
 sorted order. Any persistence error rolls back all candidate changes.
+
+Known limitation (ledger-deferred): candidate deletion is global
+(``DELETE ... WHERE status = 'candidate'``) even when payload scopes the run to
+one event/workspace, so a scoped rerun can clear other scopes' candidate rows
+until they rerun. Confirmed/ignored clusters and members are never deleted.
 """
 from __future__ import annotations
 

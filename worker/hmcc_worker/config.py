@@ -10,8 +10,10 @@ Duplicate grouping / local CLIP environment variables (defaults in parens):
 * ``HMCC_DUP_HASH_MAX_DISTANCE`` (10) — dHash Hamming distance when enabled.
 * ``HMCC_CLIP_URL`` (http://clip:8000) — local CLIP service ``/vector`` URL.
 * ``HMCC_CLIP_TIMEOUT_S`` (30) — local CLIP request timeout.
+* ``HMCC_CLIP_ALLOWED_HOSTS`` (empty) — optional comma-separated private hostnames.
 * ``HMCC_FACES_URL`` (http://faces:8001) — local faces service ``/extract_faces`` URL.
 * ``HMCC_FACES_TIMEOUT_S`` (30) — local faces request timeout.
+* ``HMCC_FACES_ALLOWED_HOSTS`` (empty) — optional comma-separated private hostnames.
 * ``HMCC_FACE_VIDEO_SAMPLES`` (6) — max evenly spaced frames sampled per video.
 * ``HMCC_MIN_FACE_DET_SCORE`` (0.65) — minimum face detection score.
 * ``HMCC_MIN_FACE_BBOX_PX`` (48) — minimum face bbox width/height in pixels.
@@ -22,6 +24,11 @@ Duplicate grouping / local CLIP environment variables (defaults in parens):
 * ``HMCC_ACTION_MAX_FRAMES`` (12) — max evenly sampled video frames per asset.
 * ``HMCC_ACTION_TIMEOUT_S`` (120) — local Ollama request timeout.
 * ``HMCC_OLLAMA_ALLOWED_HOSTS`` (empty) — optional comma-separated private hostnames.
+* ``HMCC_WORKER_POLL_SECONDS`` (2) — idle queue poll interval.
+* ``HMCC_RETRY_BACKOFF_SECONDS`` (60,300,1800) — retry delays for failed jobs.
+* ``HMCC_JOB_STALE_SECONDS`` (1800) — reclaim running jobs whose lock is older.
+* ``HMCC_JOB_TIMEOUT_S`` (900) — per-job handler timeout in seconds (<=0 disables).
+* ``HMCC_MAX_ORIGINAL_BYTES`` (0 = unlimited) — reject larger originals before copy.
 """
 from __future__ import annotations
 
@@ -83,6 +90,9 @@ class Config:
     )
     poll_seconds: float = 2.0
     retry_backoff_seconds: tuple[int, ...] = (60, 300, 1800)
+    job_stale_seconds: int = 1800
+    job_timeout_s: float = 900.0
+    max_original_bytes: int = 0
 
     # Technical QC thresholds (advisory defaults, spec §5.8 / §11)
     min_preview_px: int = 1000
@@ -111,10 +121,12 @@ class Config:
     # Local (on-premises) CLIP service used to embed sampled video frames
     clip_url: str = "http://clip:8000"
     clip_timeout_s: float = 30.0
+    clip_allowed_hosts: tuple[str, ...] = ()
 
     # Local (on-premises) faces service and face quality/clustering defaults
     faces_url: str = "http://faces:8001"
     faces_timeout_s: float = 30.0
+    faces_allowed_hosts: tuple[str, ...] = ()
     face_video_samples: int = 6
     min_face_det_score: float = 0.65
     min_face_bbox_px: int = 48
@@ -177,6 +189,9 @@ class Config:
             retry_backoff_seconds=_int_tuple(
                 get("HMCC_RETRY_BACKOFF_SECONDS"), (60, 300, 1800)
             ),
+            job_stale_seconds=max(1, get_int("HMCC_JOB_STALE_SECONDS", 1800)),
+            job_timeout_s=get_float("HMCC_JOB_TIMEOUT_S", 900.0),
+            max_original_bytes=max(0, get_int("HMCC_MAX_ORIGINAL_BYTES", 0)),
             min_preview_px=get_int("HMCC_MIN_PREVIEW_PX", 1000),
             preview_max_px=get_int("HMCC_PREVIEW_MAX_PX", 1600),
             blur_percentile=get_float("HMCC_BLUR_PERCENTILE", 15.0),
@@ -199,8 +214,18 @@ class Config:
             dup_hash_max_distance=get_int("HMCC_DUP_HASH_MAX_DISTANCE", 10),
             clip_url=str(get("HMCC_CLIP_URL", "http://clip:8000")).rstrip("/"),
             clip_timeout_s=get_float("HMCC_CLIP_TIMEOUT_S", 30.0),
+            clip_allowed_hosts=tuple(
+                part.strip().lower()
+                for part in str(get("HMCC_CLIP_ALLOWED_HOSTS", "") or "").split(",")
+                if part.strip()
+            ),
             faces_url=str(get("HMCC_FACES_URL", "http://faces:8001")).rstrip("/"),
             faces_timeout_s=get_float("HMCC_FACES_TIMEOUT_S", 30.0),
+            faces_allowed_hosts=tuple(
+                part.strip().lower()
+                for part in str(get("HMCC_FACES_ALLOWED_HOSTS", "") or "").split(",")
+                if part.strip()
+            ),
             face_video_samples=get_int("HMCC_FACE_VIDEO_SAMPLES", 6),
             min_face_det_score=get_float("HMCC_MIN_FACE_DET_SCORE", 0.65),
             min_face_bbox_px=get_int("HMCC_MIN_FACE_BBOX_PX", 48),
