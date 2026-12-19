@@ -1213,6 +1213,28 @@ body {
   min-width: 0;
 }
 
+.hmcc-review-refreshing {
+  margin: 0;
+  font-size: 0.8rem;
+}
+
+.hmcc-review-refresh-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border: 1px solid #f1c4c4;
+  border-radius: 8px;
+  background: #fef2f2;
+  font-size: 0.84rem;
+}
+
+.hmcc-review-refresh-error p {
+  margin: 0;
+}
+
 .hmcc-analysis-errors {
   padding: 12px 14px;
   border: 1px solid #ead6a8;

@@ -732,8 +732,13 @@ describe('ReviewPage', () => {
     expect(screen.queryByRole('button', { name: 'Undo' })).not.toBeInTheDocument();
     expect(screen.queryByLabelText(/reason/i)).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Complete review' })).toBeDisabled();
+    const uploadButton = screen.getByRole('button', { name: 'Upload card' });
+    expect(uploadButton).toBeDisabled();
+    fireEvent.click(uploadButton);
+    expect(screen.queryByRole('dialog', { name: /upload card/i })).not.toBeInTheDocument();
     expect(mockedApiCall).not.toHaveBeenCalledWith('review.items.decide', expect.anything());
     expect(mockedApiCall).not.toHaveBeenCalledWith('review.items.defer', expect.anything());
+    expect(mockedApiCall).not.toHaveBeenCalledWith('review.batches.create', expect.anything());
   });
 
   it('shows an unavailable state when the user lacks the review capability', () => {
@@ -961,5 +966,308 @@ describe('ReviewPage', () => {
     expect(alert).toHaveTextContent(/server unavailable/i);
     fireEvent.click(within(alert).getByRole('button', { name: /try again/i }));
     expect(await screen.findByText('Opening worship.jpg')).toBeInTheDocument();
+  });
+
+  it('submits the optional reason for keep decisions when selected', async () => {
+    const harness = createHarness();
+    renderReview(harness, { batchId: 55 });
+    await screen.findByText('Opening worship.jpg');
+
+    fireEvent.change(screen.getByLabelText(/reason/i), { target: { value: 'technical' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Keep' }));
+    await waitFor(() => {
+      expect(mockedApiCall).toHaveBeenCalledWith('review.items.decide', {
+        resource_id: 101,
+        decision: 'keep',
+        reason: 'technical',
+        expected_updated_at: BASE_UPDATED,
+      });
+    });
+  });
+
+  it('keeps Complete review enabled on a resolved batch under empty filters', async () => {
+    const resolved = defaultItems().map((item) => ({
+      ...item,
+      review_state: item.resource_id === 102 ? ('reject' as const) : ('keep' as const),
+      deferred: false,
+    }));
+    const harness = createHarness({ items: resolved });
+    renderReview(harness, { batchId: 55 });
+    await screen.findByText('Opening worship.jpg');
+
+    const completeButton = () => screen.getByRole('button', { name: 'Complete review' });
+    expect(completeButton()).toBeEnabled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Unreviewed' }));
+    await waitFor(() => {
+      expect(mockedApiCall).toHaveBeenCalledWith(
+        'review.items.list',
+        expect.objectContaining({ filters: { review_state: 'pending' } }),
+      );
+    });
+    expect(await screen.findByText(/no items/i)).toBeInTheDocument();
+    expect(completeButton()).toBeEnabled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Deferred' }));
+    await waitFor(() => {
+      expect(mockedApiCall).toHaveBeenCalledWith(
+        'review.items.list',
+        expect.objectContaining({ filters: { deferred: true } }),
+      );
+    });
+    expect(await screen.findByText(/no items/i)).toBeInTheDocument();
+    expect(completeButton()).toBeEnabled();
+
+    fireEvent.click(completeButton());
+    await waitFor(() => {
+      expect(mockedApiCall).toHaveBeenCalledWith('review.batches.complete', { batch_id: 55 });
+    });
+  });
+
+  it('silently refreshes during polling without unmounting the grid, selection, focus or video', async () => {
+    const harness = createHarness();
+    let itemListCalls = 0;
+    let resolveRefresh: ((value: ReviewListResponse) => void) | null = null;
+    mockedApiCall.mockImplementation(async (action, input) => {
+      if (action === 'review.items.list') {
+        itemListCalls += 1;
+        if (itemListCalls === 2) {
+          return new Promise<ReviewListResponse>((resolve) => {
+            resolveRefresh = resolve;
+          });
+        }
+      }
+      return harness.handler(action, input);
+    });
+
+    let intervalHandler: (() => void) | null = null;
+    const setIntervalSpy = vi.spyOn(window, 'setInterval').mockImplementation(((handler: TimerHandler) => {
+      if (typeof handler === 'function') {
+        intervalHandler = handler as () => void;
+      }
+      return 4242;
+    }) as unknown as typeof window.setInterval);
+    const clearIntervalSpy = vi.spyOn(window, 'clearInterval').mockImplementation(() => undefined);
+
+    let rendered: ReturnType<typeof render> | null = null;
+    try {
+      rendered = render(<ReviewPage bootstrap={bootstrap} eventId={7} batchId={55} />);
+      await screen.findByText('Opening worship.jpg');
+      expect(intervalHandler).not.toBeNull();
+
+      const selectButton = () => screen.getByRole('button', { name: 'Select Sermon wide.jpg' });
+      fireEvent.click(selectButton());
+      selectButton().focus();
+      expect(selectButton()).toHaveAttribute('aria-pressed', 'true');
+      const videoBefore = screen.getByLabelText('Video preview for Sermon wide.jpg');
+
+      await act(async () => {
+        intervalHandler?.();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await waitFor(() => expect(itemListCalls).toBeGreaterThanOrEqual(2));
+      await waitFor(() => expect(screen.getByTestId('review-refreshing')).toBeInTheDocument());
+
+      expect(screen.getByTestId('review-item-102')).toBeInTheDocument();
+      expect(screen.queryByText(/loading review/i)).not.toBeInTheDocument();
+      expect(screen.getByLabelText('Video preview for Sermon wide.jpg')).toBe(videoBefore);
+      expect(selectButton()).toHaveAttribute('aria-pressed', 'true');
+      expect(document.activeElement).toBe(selectButton());
+
+      await act(async () => {
+        resolveRefresh?.(harness.makeListResponse({ batch_id: 55, filters: {} }));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await waitFor(() => {
+        expect(screen.queryByTestId('review-refreshing')).not.toBeInTheDocument();
+      });
+      expect(screen.getByLabelText('Video preview for Sermon wide.jpg')).toBe(videoBefore);
+      expect(selectButton()).toHaveAttribute('aria-pressed', 'true');
+      expect(document.activeElement).toBe(selectButton());
+
+      rendered.unmount();
+      rendered = null;
+      expect(clearIntervalSpy).toHaveBeenCalled();
+    } finally {
+      rendered?.unmount();
+      setIntervalSpy.mockRestore();
+      clearIntervalSpy.mockRestore();
+    }
+  });
+
+  it('ignores a stale save failure after the filter scope changes', async () => {
+    const harness = createHarness();
+    let rejectDecision: ((error: unknown) => void) | null = null;
+    mockedApiCall.mockImplementation(async (action, input) => {
+      if (action === 'review.items.decide') {
+        return new Promise<ReviewItem>((_resolve, reject) => {
+          rejectDecision = reject;
+        });
+      }
+      return harness.handler(action, input);
+    });
+    render(<ReviewPage bootstrap={bootstrap} eventId={7} batchId={55} />);
+    await screen.findByText('Opening worship.jpg');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Keep' }));
+    await waitFor(() => expect(rejectDecision).not.toBeNull());
+
+    fireEvent.click(screen.getByRole('button', { name: 'Deferred' }));
+    await waitFor(() => expect(screen.getByTestId('review-item-103')).toBeInTheDocument());
+    await waitFor(() => {
+      expect(screen.queryByText(/loading review/i)).not.toBeInTheDocument();
+    });
+
+    await act(async () => {
+      rejectDecision?.(new Error('Stale save failed'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Keep' })).toBeEnabled());
+
+    expect(screen.queryByTestId('review-notice')).not.toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByTestId('review-item-103')).toBeInTheDocument();
+    expect(screen.queryByTestId('review-item-101')).not.toBeInTheDocument();
+    const progress = screen.getByTestId('review-progress');
+    expect(progress).toHaveTextContent('Unreviewed 3');
+    expect(progress).toHaveTextContent('Kept 1');
+  });
+
+  it('does not claim a refresh when a conflict reload fails and rolls back optimistic state', async () => {
+    const harness = createHarness();
+    const baseHandler = harness.handler;
+    let listCalls = 0;
+    mockedApiCall.mockImplementation(async (action, input) => {
+      if (action === 'review.items.decide') {
+        harness.setItem(101, {
+          review_state: 'reject',
+          updated_at: '2026-12-17 10:30:00',
+        });
+        throw new ApiRequestError('conflict', 'Item has changed since it was loaded', 409);
+      }
+      if (action === 'review.items.list') {
+        listCalls += 1;
+        if (listCalls === 2) {
+          throw new Error('Reload network down');
+        }
+      }
+      return baseHandler(action, input);
+    });
+    render(<ReviewPage bootstrap={bootstrap} eventId={7} batchId={55} />);
+    await screen.findByText('Opening worship.jpg');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Keep' }));
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(/conflict/i);
+    expect(alert).toHaveTextContent(/could not refresh/i);
+    expect(alert).not.toHaveTextContent(/list has been refreshed/i);
+    await waitFor(() => {
+      expect(within(screen.getByTestId('review-item-101')).getByText('Pending')).toBeInTheDocument();
+    });
+    const progress = screen.getByTestId('review-progress');
+    expect(progress).toHaveTextContent('Unreviewed 3');
+    expect(progress).toHaveTextContent('Kept 1');
+    expect(listCalls).toBe(2);
+  });
+
+  it('surfaces event and batch detail load errors with retry and keeps correct partial batch counts', async () => {
+    const harness = createHarness();
+    const baseHandler = harness.handler;
+    let failDetail = true;
+    mockedApiCall.mockImplementation(async (action, input) => {
+      if (failDetail && (action === 'review.events.get' || action === 'review.batches.list')) {
+        throw new Error('Detail service down');
+      }
+      if (action === 'review.items.list') {
+        const response = (await baseHandler(action, input)) as ReviewListResponse;
+        return {
+          ...response,
+          batch: response.batch ? { ...response.batch, item_count: undefined } : null,
+        };
+      }
+      return baseHandler(action, input);
+    });
+    render(<ReviewPage bootstrap={bootstrap} eventId={7} batchId={55} />);
+    await screen.findByText('Opening worship.jpg');
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(/could not load event details/i);
+    expect(alert).toHaveTextContent(/could not load batches/i);
+    const sidebar = screen.getByRole('complementary', { name: /batches/i });
+    expect(within(sidebar).getByText('Camera A')).toBeInTheDocument();
+    const cameraAButton = within(sidebar).getByRole('button', { name: /Camera A/i });
+    expect(within(cameraAButton).getByText('4 items')).toBeInTheDocument();
+    expect(within(sidebar).queryByText('0 items')).not.toBeInTheDocument();
+
+    failDetail = false;
+    fireEvent.click(within(alert).getByRole('button', { name: /retry/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(
+        within(screen.getByRole('complementary', { name: /batches/i })).getByText('Camera B'),
+      ).toBeInTheDocument();
+    });
+  });
+
+  it('merges partial batch results from items list with known batch counts', async () => {
+    const harness = createHarness();
+    const baseHandler = harness.handler;
+    mockedApiCall.mockImplementation(async (action, input) => {
+      if (action === 'review.items.list') {
+        const response = (await baseHandler(action, input)) as ReviewListResponse;
+        return {
+          ...response,
+          batch: response.batch ? { ...response.batch, item_count: undefined } : null,
+        };
+      }
+      return baseHandler(action, input);
+    });
+    render(<ReviewPage bootstrap={bootstrap} eventId={7} batchId={55} />);
+    await screen.findByText('Opening worship.jpg');
+
+    const sidebar = await screen.findByRole('complementary', { name: /batches/i });
+    await waitFor(() => {
+      expect(within(sidebar).getByText('Camera A')).toBeInTheDocument();
+      const cameraAButton = within(sidebar).getByRole('button', { name: /Camera A/i });
+      expect(within(cameraAButton).getByText('4 items')).toBeInTheDocument();
+      expect(within(cameraAButton).queryByText('0 items')).not.toBeInTheDocument();
+    });
+  });
+
+  it('disables Upload card in locked batch or event contexts without calling upload mutations', async () => {
+    const reviewedBatchHarness = createHarness({
+      event: makeEvent({ status: 'reviewing' }),
+      batches: [makeBatch({ id: 55, status: 'reviewed', item_count: 4 })],
+    });
+    renderReview(reviewedBatchHarness, { batchId: 55 });
+    await screen.findByText('Opening worship.jpg');
+    let uploadButton = screen.getByRole('button', { name: 'Upload card' });
+    expect(uploadButton).toBeDisabled();
+    fireEvent.click(uploadButton);
+    expect(screen.queryByRole('dialog', { name: /upload card/i })).not.toBeInTheDocument();
+
+    cleanup();
+    mockedApiCall.mockReset();
+
+    const closedEventHarness = createHarness({
+      event: makeEvent({ status: 'finalized' }),
+      batches: [makeBatch({ id: 55, status: 'in_review', item_count: 4 })],
+    });
+    renderReview(closedEventHarness, { batchId: 55 });
+    await screen.findByText('Opening worship.jpg');
+    uploadButton = screen.getByRole('button', { name: 'Upload card' });
+    expect(uploadButton).toBeDisabled();
+    fireEvent.click(uploadButton);
+    expect(screen.queryByRole('dialog', { name: /upload card/i })).not.toBeInTheDocument();
+
+    const mutationActions = mockedApiCall.mock.calls
+      .map((call) => call[0])
+      .filter((action) =>
+        ['review.batches.create', 'review.batches.upload', 'review.batches.close'].includes(action),
+      );
+    expect(mutationActions).toHaveLength(0);
   });
 });

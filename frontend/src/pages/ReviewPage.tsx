@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ApiRequestError, apiCall } from '../lib/api';
 import type {
   BatchSummary,
@@ -199,11 +199,37 @@ function mergeReturnedItem(current: ReviewItem, returned: Partial<ReviewItem>): 
   };
 }
 
+function buildItemsPayload(
+  eventId: number,
+  batchId: number | null,
+  filterId: ReviewFilterId,
+): Record<string, unknown> {
+  const filter = REVIEW_FILTERS.find((option) => option.id === filterId) ?? REVIEW_FILTERS[0];
+  const payload: Record<string, unknown> = {
+    event_id: eventId,
+    filters: { ...filter.filters },
+  };
+  if (batchId != null) {
+    payload.batch_id = batchId;
+  }
+  return payload;
+}
+
 function mergeBatch(batches: BatchSummary[], updated: BatchSummary): BatchSummary[] {
-  if (!batches.some((batch) => batch.id === updated.id)) {
+  const existing = batches.find((batch) => batch.id === updated.id);
+  if (!existing) {
     return [...batches, updated];
   }
-  return batches.map((batch) => (batch.id === updated.id ? { ...batch, ...updated } : batch));
+  const merged: BatchSummary = {
+    ...existing,
+    ...updated,
+    item_count: updated.item_count ?? existing.item_count,
+  };
+  return batches.map((batch) => (batch.id === updated.id ? merged : batch));
+}
+
+function scopeTokenFor(eventId: number | null, batchId: number | null, filterId: ReviewFilterId): string {
+  return `${eventId ?? 'none'}:${batchId ?? 'all'}:${filterId}`;
 }
 
 export default function ReviewPage({
@@ -227,9 +253,14 @@ export default function ReviewPage({
   const [counts, setCounts] = useState<ReviewCounts>(emptyCounts);
   const [itemsLoading, setItemsLoading] = useState(true);
   const [itemsError, setItemsError] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const [backgroundError, setBackgroundError] = useState<string | null>(null);
   const [itemsReloadKey, setItemsReloadKey] = useState(0);
   const [eventStatus, setEventStatus] = useState('');
-  const [canDecideScope, setCanDecideScope] = useState(false);
+  const [scopeCanDecide, setScopeCanDecide] = useState<boolean | null>(null);
+  const [eventDetailError, setEventDetailError] = useState<string | null>(null);
+  const [eventDetailLoading, setEventDetailLoading] = useState(false);
+  const [eventDetailReloadKey, setEventDetailReloadKey] = useState(0);
 
   const [activeFilter, setActiveFilter] = useState<ReviewFilterId>('all');
   const [selectedResourceId, setSelectedResourceId] = useState<number | null>(null);
@@ -240,13 +271,29 @@ export default function ReviewPage({
   const [showUpload, setShowUpload] = useState(false);
   const [overlay, setOverlay] = useState<{ mode: 'compare' | 'preview'; resourceId: number } | null>(null);
 
-  useEffect(() => {
-    setSelectedEventId(eventId ?? null);
-  }, [eventId]);
+  const scopeToken = scopeTokenFor(selectedEventId, selectedBatchId, activeFilter);
+  const scopeTokenRef = useRef<string>(scopeToken);
+  scopeTokenRef.current = scopeToken;
+  const selectedEventIdRef = useRef<number | null>(selectedEventId);
+  selectedEventIdRef.current = selectedEventId;
+  const itemsScopeRef = useRef<string | null>(null);
+  const batchesRequestRef = useRef(0);
+  const saveRequestRef = useRef(0);
+  const completeRequestRef = useRef(0);
 
   useEffect(() => {
+    setSelectedEventId(eventId ?? null);
     setSelectedBatchId(batchId ?? null);
-  }, [batchId]);
+    setSelectedResourceId(null);
+    setActiveFilter('all');
+    setReason('');
+    setNotice(null);
+    setScopeCanDecide(null);
+    setEventDetail(null);
+    setEventDetailError(null);
+    setBatches([]);
+    batchesRequestRef.current += 1;
+  }, [eventId, batchId]);
 
   useEffect(() => {
     if (!reviewAllowed) {
@@ -287,13 +334,34 @@ export default function ReviewPage({
     };
   }, [reviewAllowed, eventsReloadKey]);
 
+  function applyItemsResult(result: ReviewListResult): void {
+    const list = Array.isArray(result.items) ? result.items : [];
+    const nextCounts = normalizeCounts(result.counts, list);
+    setItems(list);
+    setCounts(nextCounts);
+    if (list.length > 0) {
+      setScopeCanDecide(list.some((item) => item.can_decide));
+    }
+    setEventStatus(typeof result.event_status === 'string' ? result.event_status : '');
+    if (result.batch) {
+      const partial = result.batch;
+      const enriched: BatchSummary =
+        partial.item_count != null ? partial : { ...partial, item_count: nextCounts.total };
+      setBatches((current) => mergeBatch(current, enriched));
+    }
+  }
+
   useEffect(() => {
     if (!reviewAllowed || selectedEventId == null) {
       setEventDetail(null);
       setBatches([]);
+      setEventDetailError(null);
+      setEventDetailLoading(false);
       return;
     }
     let cancelled = false;
+    setEventDetailLoading(true);
+    setEventDetailError(null);
     setEventDetail(null);
     setBatches([]);
     async function loadEventDetail() {
@@ -307,64 +375,87 @@ export default function ReviewPage({
       if (detailResult.status === 'fulfilled') {
         setEventDetail(detailResult.value);
       }
+      let loadedBatches: BatchSummary[] | null = null;
       if (batchesResult.status === 'fulfilled' && Array.isArray(batchesResult.value)) {
-        setBatches(batchesResult.value);
+        loadedBatches = batchesResult.value;
       } else if (detailResult.status === 'fulfilled' && Array.isArray(detailResult.value.batches)) {
-        setBatches(detailResult.value.batches);
+        loadedBatches = detailResult.value.batches;
       }
+      if (loadedBatches) {
+        setBatches(loadedBatches);
+      }
+      const errors: string[] = [];
+      if (detailResult.status === 'rejected') {
+        errors.push(
+          `Could not load event details: ${errorMessage(detailResult.reason, 'Unknown error')}`,
+        );
+      }
+      if (batchesResult.status === 'rejected' && !loadedBatches) {
+        errors.push(
+          `Could not load batches: ${errorMessage(batchesResult.reason, 'Unknown error')}`,
+        );
+      }
+      setEventDetailError(errors.length > 0 ? errors.join(' · ') : null);
+      setEventDetailLoading(false);
     }
     void loadEventDetail();
     return () => {
       cancelled = true;
     };
-  }, [reviewAllowed, selectedEventId]);
+  }, [reviewAllowed, selectedEventId, eventDetailReloadKey]);
 
   useEffect(() => {
     if (!reviewAllowed || selectedEventId == null) {
+      itemsScopeRef.current = null;
       setItems([]);
       setCounts(emptyCounts());
       setItemsLoading(false);
       setItemsError(null);
-      setCanDecideScope(false);
+      setRefreshing(false);
+      setBackgroundError(null);
+      setScopeCanDecide(null);
       return;
     }
+    const currentScopeKey = scopeTokenFor(selectedEventId, selectedBatchId, activeFilter);
+    const fullLoad = itemsScopeRef.current !== currentScopeKey || itemsError !== null;
+    itemsScopeRef.current = currentScopeKey;
     let cancelled = false;
-    const filter = REVIEW_FILTERS.find((option) => option.id === activeFilter) ?? REVIEW_FILTERS[0];
-    const payload: Record<string, unknown> = {
-      event_id: selectedEventId,
-      filters: { ...filter.filters },
-    };
-    if (selectedBatchId != null) {
-      payload.batch_id = selectedBatchId;
-    }
+    const payload = buildItemsPayload(selectedEventId, selectedBatchId, activeFilter);
     async function loadItems() {
-      setItemsLoading(true);
-      setItemsError(null);
+      if (fullLoad) {
+        setItemsLoading(true);
+        setItemsError(null);
+        setRefreshing(false);
+        setBackgroundError(null);
+      } else {
+        setRefreshing(true);
+        setBackgroundError(null);
+      }
       try {
         const result = await apiCall<ReviewListResult>('review.items.list', payload);
         if (cancelled) {
           return;
         }
-        const list = Array.isArray(result.items) ? result.items : [];
-        setItems(list);
-        setCounts(normalizeCounts(result.counts, list));
-        setCanDecideScope(list.some((item) => item.can_decide));
-        setEventStatus(typeof result.event_status === 'string' ? result.event_status : '');
-        if (result.batch) {
-          const batchFromResult = result.batch;
-          setBatches((current) => mergeBatch(current, batchFromResult));
-        }
+        applyItemsResult(result);
       } catch (error) {
         if (cancelled) {
           return;
         }
-        setItems([]);
-        setCounts(emptyCounts());
-        setCanDecideScope(false);
-        setItemsError(errorMessage(error, 'Could not load review items.'));
+        if (fullLoad) {
+          setItems([]);
+          setCounts(emptyCounts());
+          setScopeCanDecide(null);
+          setItemsError(errorMessage(error, 'Could not load review items.'));
+        } else {
+          setBackgroundError(errorMessage(error, 'Could not refresh review items.'));
+        }
       } finally {
         if (!cancelled) {
-          setItemsLoading(false);
+          if (fullLoad) {
+            setItemsLoading(false);
+          } else {
+            setRefreshing(false);
+          }
         }
       }
     }
@@ -444,6 +535,48 @@ export default function ReviewPage({
   const effectiveEventStatus = eventStatus || eventDetail?.status || selectedEvent?.status || '';
   const eventLocked =
     effectiveEventStatus !== '' && !['collecting', 'reviewing', 'ready'].includes(effectiveEventStatus);
+  const selectedBatchOpen =
+    selectedBatch != null && selectedBatch.status !== 'reviewed' && selectedBatch.status !== 'void';
+  const defaultScopeDecidable =
+    reviewAllowed && selectedBatch != null && selectedBatchOpen && !eventLocked;
+  const scopeDecidable = scopeCanDecide ?? defaultScopeDecidable;
+  const cardsClosed =
+    Boolean(selectedEvent?.cards_closed_at) || Boolean(eventDetail?.cards_closed_at);
+  const uploadEventOpen =
+    (effectiveEventStatus === 'collecting' || effectiveEventStatus === 'reviewing') && !cardsClosed;
+  const selectedBatchWritable =
+    selectedBatchId == null || (selectedBatch != null && selectedBatchOpen);
+  const uploadAllowed =
+    reviewAllowed && uploadEventOpen && selectedBatchWritable && scopeDecidable;
+  let uploadDisabledReason: string | undefined;
+  if (!uploadEventOpen) {
+    uploadDisabledReason = cardsClosed
+      ? 'Cards are closed for this event.'
+      : 'Uploads are only available while an event is collecting or reviewing.';
+  } else if (!selectedBatchWritable) {
+    uploadDisabledReason = 'The selected batch is locked and cannot accept uploads.';
+  } else if (!scopeDecidable) {
+    uploadDisabledReason = 'You do not have permission to upload in this context.';
+  }
+
+  const uploadEvents = useMemo(() => {
+    const merged = events.map((event) =>
+      event.id === selectedEventId && selectedEvent ? { ...event, ...selectedEvent } : event,
+    );
+    if (selectedEvent && !merged.some((event) => event.id === selectedEvent.id)) {
+      merged.push(selectedEvent);
+    }
+    return merged.filter(
+      (event) =>
+        (event.status === 'collecting' || event.status === 'reviewing') && !event.cards_closed_at,
+    );
+  }, [events, selectedEvent, selectedEventId]);
+
+  useEffect(() => {
+    if (!uploadAllowed && showUpload) {
+      setShowUpload(false);
+    }
+  }, [uploadAllowed, showUpload]);
 
   let completeDisabledReason = 'Complete review';
   if (completing) {
@@ -460,7 +593,7 @@ export default function ReviewPage({
     completeDisabledReason = 'This batch has been voided.';
   } else if (eventLocked) {
     completeDisabledReason = 'This event is locked.';
-  } else if (!canDecideScope) {
+  } else if (!scopeDecidable) {
     completeDisabledReason = 'You cannot complete review for this batch.';
   } else if (counts.blocking > 0) {
     completeDisabledReason = 'Resolve every pending and deferred item first.';
@@ -472,45 +605,70 @@ export default function ReviewPage({
     selectedBatchId == null ||
     selectedBatch == null ||
     counts.blocking > 0 ||
-    !canDecideScope ||
+    !scopeDecidable ||
     eventLocked ||
     selectedBatch.status === 'reviewed' ||
     selectedBatch.status === 'void';
 
-  async function refreshBatches(): Promise<void> {
-    if (selectedEventId == null) {
-      return;
+  async function refreshBatches(options: { eventId?: number; silent?: boolean } = {}): Promise<boolean> {
+    const targetEventId = options.eventId ?? selectedEventIdRef.current;
+    if (!reviewAllowed || targetEventId == null) {
+      return false;
     }
+    const requestId = ++batchesRequestRef.current;
     try {
-      const list = await apiCall<BatchSummary[]>('review.batches.list', { event_id: selectedEventId });
+      const list = await apiCall<BatchSummary[]>('review.batches.list', { event_id: targetEventId });
+      if (requestId !== batchesRequestRef.current || selectedEventIdRef.current !== targetEventId) {
+        return false;
+      }
       if (Array.isArray(list)) {
         setBatches(list);
       }
+      return true;
     } catch (error) {
-      setNotice({
-        kind: 'error',
-        message: `Could not refresh batch statuses. ${errorMessage(error, 'Please try again.')}`,
-      });
+      if (requestId !== batchesRequestRef.current || selectedEventIdRef.current !== targetEventId) {
+        return false;
+      }
+      if (!options.silent) {
+        setNotice({
+          kind: 'error',
+          message: `Could not refresh batch statuses. ${errorMessage(error, 'Please try again.')}`,
+        });
+      }
+      return false;
     }
   }
 
   function handleSelectEvent(nextEventId: number | null): void {
+    batchesRequestRef.current += 1;
     setSelectedEventId(nextEventId);
     setSelectedBatchId(null);
     setSelectedResourceId(null);
     setActiveFilter('all');
     setReason('');
     setNotice(null);
-    setCanDecideScope(false);
+    setScopeCanDecide(null);
     setEventDetail(null);
+    setEventDetailError(null);
+    setEventDetailLoading(false);
     setBatches([]);
+    setBackgroundError(null);
+    setRefreshing(false);
   }
 
   function handleSelectBatch(nextBatchId: number | null): void {
     setSelectedBatchId(nextBatchId);
     setSelectedResourceId(null);
+    setActiveFilter('all');
     setNotice(null);
-    setCanDecideScope(false);
+    setScopeCanDecide(null);
+    setBackgroundError(null);
+  }
+
+  function handleFilterChange(nextFilter: ReviewFilterId): void {
+    setActiveFilter(nextFilter);
+    setSelectedResourceId(null);
+    setBackgroundError(null);
   }
 
   function handleUploadClose(): void {
@@ -524,12 +682,54 @@ export default function ReviewPage({
     setItemsReloadKey((key) => key + 1);
   }
 
+  async function reloadAfterConflict(
+    requestScope: string,
+    reloadPayload: Record<string, unknown>,
+    rollback: () => void,
+  ): Promise<void> {
+    try {
+      const result = await apiCall<ReviewListResult>('review.items.list', reloadPayload);
+      if (scopeTokenRef.current !== requestScope) {
+        return;
+      }
+      applyItemsResult(result);
+      setNotice({
+        kind: 'conflict',
+        message:
+          'Conflict: this item changed since it was loaded. The list has been refreshed; review the current decision and try again.',
+      });
+    } catch (reloadError) {
+      if (scopeTokenRef.current !== requestScope) {
+        return;
+      }
+      rollback();
+      setNotice({
+        kind: 'error',
+        message: `Conflict: this item changed since it was loaded. Could not refresh the list: ${errorMessage(
+          reloadError,
+          'Please refresh and try again.',
+        )}`,
+      });
+    }
+  }
+
   async function runDecision(item: ReviewItem, decision: ReviewDecision): Promise<void> {
-    if (!reviewAllowed || !item.can_decide || savingId !== null) {
+    if (!reviewAllowed || !item.can_decide || savingId !== null || selectedEventId == null) {
       return;
     }
+    const requestScope = scopeTokenRef.current;
+    const reloadPayload = buildItemsPayload(selectedEventId, selectedBatchId, activeFilter);
+    const saveRequest = ++saveRequestRef.current;
     const previous = { review_state: item.review_state, deferred: isItemDeferred(item) };
     const optimistic = { review_state: decision, deferred: previous.deferred };
+    const rollback = () => {
+      setItems((current) =>
+        current.map((candidate) =>
+          candidate.resource_id === item.resource_id ? item : candidate,
+        ),
+      );
+      setCounts((current) => adjustCounts(current, optimistic, previous));
+    };
     setSelectedResourceId(item.resource_id);
     setSavingId(item.resource_id);
     setNotice(null);
@@ -547,12 +747,15 @@ export default function ReviewPage({
       decision,
       expected_updated_at: item.updated_at,
     };
-    if (decision === 'reject' && reason) {
+    if (reason && decision !== 'pending') {
       payload.reason = reason;
     }
 
     try {
       const returned = await apiCall<ReviewItem>('review.items.decide', payload);
+      if (scopeTokenRef.current !== requestScope) {
+        return;
+      }
       if (returned && typeof returned === 'object') {
         setItems((current) =>
           current.map((candidate) =>
@@ -575,38 +778,44 @@ export default function ReviewPage({
       }
       setReason('');
     } catch (error) {
+      if (scopeTokenRef.current !== requestScope) {
+        return;
+      }
       if (isConflictError(error)) {
-        setNotice({
-          kind: 'conflict',
-          message:
-            'Conflict: this item changed since it was loaded. The list has been refreshed; review the current decision and try again.',
-        });
-        setItemsReloadKey((key) => key + 1);
+        await reloadAfterConflict(requestScope, reloadPayload, rollback);
       } else {
-        setItems((current) =>
-          current.map((candidate) =>
-            candidate.resource_id === item.resource_id ? item : candidate,
-          ),
-        );
-        setCounts((current) => adjustCounts(current, optimistic, previous));
+        rollback();
         setNotice({
           kind: 'error',
           message: `Could not save the decision. ${errorMessage(error, 'Please try again.')}`,
         });
       }
     } finally {
-      setSavingId(null);
+      if (saveRequestRef.current === saveRequest) {
+        setSavingId(null);
+      }
     }
   }
 
   async function runDefer(item: ReviewItem): Promise<void> {
-    if (!reviewAllowed || !item.can_decide || savingId !== null) {
+    if (!reviewAllowed || !item.can_decide || savingId !== null || selectedEventId == null) {
       return;
     }
+    const requestScope = scopeTokenRef.current;
+    const reloadPayload = buildItemsPayload(selectedEventId, selectedBatchId, activeFilter);
+    const saveRequest = ++saveRequestRef.current;
     const beforeDeferred = isItemDeferred(item);
     const nextDeferred = !beforeDeferred;
     const previous = { review_state: item.review_state, deferred: beforeDeferred };
     const optimistic = { review_state: item.review_state, deferred: nextDeferred };
+    const rollback = () => {
+      setItems((current) =>
+        current.map((candidate) =>
+          candidate.resource_id === item.resource_id ? item : candidate,
+        ),
+      );
+      setCounts((current) => adjustCounts(current, optimistic, previous));
+    };
     setSelectedResourceId(item.resource_id);
     setSavingId(item.resource_id);
     setNotice(null);
@@ -625,6 +834,9 @@ export default function ReviewPage({
         deferred: nextDeferred,
         expected_updated_at: item.updated_at,
       });
+      if (scopeTokenRef.current !== requestScope) {
+        return;
+      }
       if (returned && typeof returned === 'object') {
         setItems((current) =>
           current.map((candidate) =>
@@ -646,27 +858,22 @@ export default function ReviewPage({
         }
       }
     } catch (error) {
+      if (scopeTokenRef.current !== requestScope) {
+        return;
+      }
       if (isConflictError(error)) {
-        setNotice({
-          kind: 'conflict',
-          message:
-            'Conflict: this item changed since it was loaded. The list has been refreshed; review the current decision and try again.',
-        });
-        setItemsReloadKey((key) => key + 1);
+        await reloadAfterConflict(requestScope, reloadPayload, rollback);
       } else {
-        setItems((current) =>
-          current.map((candidate) =>
-            candidate.resource_id === item.resource_id ? item : candidate,
-          ),
-        );
-        setCounts((current) => adjustCounts(current, optimistic, previous));
+        rollback();
         setNotice({
           kind: 'error',
           message: `Could not save the bookmark. ${errorMessage(error, 'Please try again.')}`,
         });
       }
     } finally {
-      setSavingId(null);
+      if (saveRequestRef.current === saveRequest) {
+        setSavingId(null);
+      }
     }
   }
 
@@ -674,35 +881,45 @@ export default function ReviewPage({
     if (completeDisabled || selectedBatchId == null) {
       return;
     }
+    const requestScope = scopeTokenRef.current;
+    const requestBatchId = selectedBatchId;
+    const requestEventId = selectedEventId;
+    const request = ++completeRequestRef.current;
     setCompleting(true);
     setNotice(null);
     try {
       const completed = await apiCall<BatchSummary>('review.batches.complete', {
-        batch_id: selectedBatchId,
+        batch_id: requestBatchId,
       });
+      if (scopeTokenRef.current !== requestScope) {
+        return;
+      }
       if (completed && typeof completed === 'object') {
         setBatches((current) => mergeBatch(current, completed));
       } else {
-        void refreshBatches();
+        void refreshBatches({ eventId: requestEventId ?? undefined });
       }
       setItems((current) =>
         current.map((item) =>
-          item.batch_id === selectedBatchId ? { ...item, can_decide: false } : item,
+          item.batch_id === requestBatchId ? { ...item, can_decide: false } : item,
         ),
       );
-      setCanDecideScope(false);
+      setScopeCanDecide(false);
       const label =
         (completed && typeof completed.card_label === 'string' && completed.card_label) ||
         selectedBatch?.card_label ||
         'this batch';
       setNotice({ kind: 'success', message: `Review completed for ${label}.` });
     } catch (error) {
+      if (scopeTokenRef.current !== requestScope) {
+        return;
+      }
       if (isConflictError(error)) {
         setNotice({
           kind: 'error',
           message: `Could not complete review. ${errorMessage(error, 'The batch changed; refreshing.')}`,
         });
-        void refreshBatches();
+        void refreshBatches({ eventId: requestEventId ?? undefined });
         setItemsReloadKey((key) => key + 1);
       } else {
         setNotice({
@@ -711,7 +928,9 @@ export default function ReviewPage({
         });
       }
     } finally {
-      setCompleting(false);
+      if (completeRequestRef.current === request) {
+        setCompleting(false);
+      }
     }
   }
 
@@ -782,10 +1001,7 @@ export default function ReviewPage({
         counts={counts}
         progress={progress}
         activeFilter={activeFilter}
-        onFilterChange={(nextFilter) => {
-          setActiveFilter(nextFilter);
-          setSelectedResourceId(null);
-        }}
+        onFilterChange={handleFilterChange}
         selectedItem={selectedItem}
         saving={savingId !== null}
         reason={reason}
@@ -820,7 +1036,13 @@ export default function ReviewPage({
             setOverlay({ mode: 'compare', resourceId: selectedItem.resource_id });
           }
         }}
-        onOpenUpload={() => setShowUpload(true)}
+        onOpenUpload={() => {
+          if (uploadAllowed) {
+            setShowUpload(true);
+          }
+        }}
+        uploadDisabled={!uploadAllowed}
+        uploadDisabledReason={uploadDisabledReason}
         onComplete={() => {
           void handleComplete();
         }}
@@ -868,6 +1090,19 @@ export default function ReviewPage({
             </div>
           ) : null}
 
+          {eventDetailError ? (
+            <div className="hmcc-sidebar-error hmcc-error" role="alert">
+              <p>{eventDetailError}</p>
+              <button
+                type="button"
+                className="hmcc-button"
+                onClick={() => setEventDetailReloadKey((key) => key + 1)}
+              >
+                Retry
+              </button>
+            </div>
+          ) : null}
+
           {selectedEventId != null ? (
             <ul className="hmcc-batch-list" aria-label="Batch list">
               <li>
@@ -905,7 +1140,11 @@ export default function ReviewPage({
                       </span>
                     </span>
                     <span className="hmcc-batch-count">
-                      {batch.item_count ?? 0} {(batch.item_count ?? 0) === 1 ? 'item' : 'items'}
+                      {batch.item_count != null
+                        ? `${batch.item_count} ${batch.item_count === 1 ? 'item' : 'items'}`
+                        : selectedBatchId === batch.id
+                          ? `${counts.total} ${counts.total === 1 ? 'item' : 'items'}`
+                          : 'Items pending'}
                     </span>
                   </button>
                 </li>
@@ -915,7 +1154,12 @@ export default function ReviewPage({
             <p className="hmcc-muted">Choose an event to see its batches.</p>
           )}
 
-          {selectedEventId != null && !itemsLoading && batches.length === 0 && !eventsError ? (
+          {selectedEventId != null &&
+          !eventDetailLoading &&
+          !eventsLoading &&
+          batches.length === 0 &&
+          !eventsError &&
+          !eventDetailError ? (
             <p className="hmcc-muted hmcc-sidebar-empty">
               No card batches yet. Upload a card to start collecting captures.
             </p>
@@ -938,6 +1182,30 @@ export default function ReviewPage({
                 ))}
               </ul>
             </section>
+          ) : null}
+
+          {refreshing && !itemsLoading && !itemsError ? (
+            <p
+              className="hmcc-review-refreshing hmcc-muted"
+              role="status"
+              aria-live="polite"
+              data-testid="review-refreshing"
+            >
+              Refreshing…
+            </p>
+          ) : null}
+
+          {backgroundError && !itemsLoading && !itemsError ? (
+            <div className="hmcc-review-refresh-error hmcc-error" role="alert">
+              <p>{backgroundError}</p>
+              <button
+                type="button"
+                className="hmcc-button"
+                onClick={() => setItemsReloadKey((key) => key + 1)}
+              >
+                Retry refresh
+              </button>
+            </div>
           ) : null}
 
           {itemsLoading ? (
@@ -974,9 +1242,15 @@ export default function ReviewPage({
         </div>
       </div>
 
-      {showUpload ? (
+      {showUpload && uploadAllowed ? (
         <UploadCardModal
-          events={events.length > 0 ? events : selectedEvent ? [selectedEvent] : []}
+          events={
+            uploadEvents.length > 0
+              ? uploadEvents
+              : uploadEventOpen && selectedEvent
+                ? [{ ...selectedEvent, status: effectiveEventStatus || selectedEvent.status }]
+                : []
+          }
           initialEventId={selectedEventId}
           onClose={handleUploadClose}
           onBatchClosed={handleBatchClosed}

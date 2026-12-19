@@ -74,6 +74,8 @@ export interface ReviewToolbarProps {
   onPreview: () => void;
   onCompare: () => void;
   onOpenUpload: () => void;
+  uploadDisabled?: boolean;
+  uploadDisabledReason?: string;
   onComplete: () => void;
   completeDisabled: boolean;
   completeDisabledReason?: string;
@@ -101,6 +103,8 @@ export default function ReviewToolbar({
   onPreview,
   onCompare,
   onOpenUpload,
+  uploadDisabled = false,
+  uploadDisabledReason,
   onComplete,
   completeDisabled,
   completeDisabledReason,
@@ -162,7 +166,8 @@ export default function ReviewToolbar({
             className="hmcc-button"
             aria-label="Upload card"
             onClick={onOpenUpload}
-            disabled={events.length === 0}
+            disabled={events.length === 0 || uploadDisabled}
+            title={uploadDisabled ? uploadDisabledReason : undefined}
           >
             Upload card
           </button>
