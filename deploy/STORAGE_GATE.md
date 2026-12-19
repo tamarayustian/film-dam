@@ -31,12 +31,27 @@ they do **not** satisfy the production gate.
 
 | Component | Locked choice | Responsibility / boundary |
 | --- | --- | --- |
-| App/DB/sidecars | DigitalOcean Droplet, Singapore, 8 vCPU / 32 GB | ResourceSpace 11.x (Apache/PHP), MariaDB, `clip`, `faces`, `hmcc-worker`, reverse proxy |
-| Local preview/cache disk | DigitalOcean Block Storage, 1.5 TB attached to app droplet | ResourceSpace previews/renditions, temp files, cache; regenerable; **excluded from offsite backup** |
+| App/DB/sidecars | DigitalOcean Droplet, Singapore, 8 vCPU / 32 GB | ResourceSpace 11.x (Apache/PHP), MariaDB, `clip`, `faces`, reverse proxy; `hmcc-worker` placement/preview access is an open Step E gate decision (see note below) |
+| Local preview/cache disk | DigitalOcean Block Storage, 1.5 TB attached to app droplet (single-attach) | ResourceSpace previews/renditions, temp files, cache; regenerable; **excluded from offsite backup**; cannot be mounted by the separate worker droplet |
 | Originals | Wasabi Hot Cloud Storage, Singapore (`ap-southeast-1`), ~12 TB budget (11 TB current), private bucket | All original captures; S3-compatible; worker accesses read-only via a separate limited key |
 | Offsite backup | Backblaze B2, ~12 TB budget | Nightly encrypted MariaDB dumps + append-only checksum copy of Wasabi originals; previews excluded |
-| Action AI | Separate DigitalOcean CPU worker, 4 vCPU / 32 GB, local Ollama only | Action-tag suggestions (pending human approval); **no external AI provider** |
+| Action AI | Separate DigitalOcean CPU worker, 4 vCPU / 32 GB, local Ollama only | Local Ollama and likely action/worker processing; **no external AI provider**; worker placement/preview access is an open Step E gate decision |
 | Edge / DNS / WAF | Cloudflare Free | DNS, proxy/WAF/TLS; separate direct/DNS-only or chunked upload path for large RAW/video because proxy body limit is ~100 MB |
+
+**Worker placement / preview-access topology gate (PENDING — staging validation required
+(not executed locally)):** The main app droplet mounts the single-attach DO block
+volume holding previews. The separate 4 vCPU / 32 GB Ollama CPU worker droplet cannot
+mount that block volume. The current single `hmcc-worker` container handles all job
+types (`analyze_item`, `group_duplicates`, `detect_faces_item`, `cluster_faces`,
+`suggest_actions`) and reads previews from local `HMCC_FILESTORE_PATH`; it has no
+built-in remote HTTP preview fetch or object-storage preview cache. Therefore the
+production worker placement and preview-access path is a **required Step E gate
+decision** (co-locate worker on main app droplet with remote private Ollama, split
+worker roles, add authenticated private HTTP preview fetch, or approved object-storage
+preview cache). A co-located staging host cannot prove the production topology;
+staging must include the separate worker droplet with no block-volume mount. Do not
+silently change the locked architecture; resolve, approve and validate the path in
+Step E before sign-off (status PENDING).
 
 Constraints: privacy-first, local Ollama only; no previews/frames sent outside
 church-controlled infrastructure; ~10 regular users, 2–3 maintainers; prices public
@@ -80,10 +95,11 @@ with the old/new cost and risk tradeoff recorded in the architecture document.
 
 **Gate failure rule:** if none of the options passes the required staging checks
 (especially originals in Wasabi, previews local on DO block volume, byte-identical
-download, worker read-only access, delete removes the Wasabi object, no core
-modifications), the gate **FAILS**. **Stop migration**, do not silently change
-architecture, and record a fallback decision (§11) — dedicated-server benchmark or
-revised storage (DO block storage fallback / other documented option) — with approval.
+download, worker placement/preview access on the separate-worker production topology,
+delete removes the Wasabi object, no core modifications), the gate **FAILS**.
+**Stop migration**, do not silently change architecture, and record a fallback
+decision (§11) — dedicated-server benchmark or revised storage (DO block storage
+fallback / other documented option) — with approval.
 
 ---
 
@@ -93,13 +109,24 @@ Use a **separate staging stack**, not production, and a disposable staging bucke
 an approved `hmcc-storage-gate/<random>` prefix if a staging bucket cannot be created;
 never delete production originals during tests):
 
-- DigitalOcean staging Droplet in Singapore, same ResourceSpace 11.x image/version and
-  PHP version as planned production, plus attached DO Block Storage volume mounted at
-  `/srv/resourcespace` for local filestore/previews/temp.
+- DigitalOcean staging main Droplet in Singapore, same ResourceSpace 11.x image/version
+  and PHP version as planned production, plus attached DO Block Storage volume mounted
+  at `/srv/resourcespace` for local filestore/previews/temp (single-attach volume).
 - MariaDB + ResourceSpace 11.x + official `clip`/`faces` sidecars + `hmcc_workspace`
-  plugin as in [`docs/operations-runbook.md`](../docs/operations-runbook.md); staging
-  copy of `hmcc-worker` image + local Ollama (or a test Ollama host on the private
-  network). No external AI endpoints.
+  plugin as in [`docs/operations-runbook.md`](../docs/operations-runbook.md).
+- **Separate DigitalOcean staging worker droplet (4 vCPU / 32 GB, same private
+  network/region) running local Ollama** to mirror the locked production topology.
+  The separate droplet must **not** mount or share the app droplet's single-attach DO
+  block preview volume (that is not possible in production; do not emulate it with a
+  co-located worker on the app droplet). Run current `hmcc-worker` code / the chosen
+  adaptation on the appropriate host(s) per the Step E worker placement/preview-access
+  decision. A co-located staging host where the worker can read previews locally does
+  **not** satisfy Step E. No external AI endpoints.
+- Staging must record the two-droplet topology (app droplet + block volume, separate
+  worker droplet with no block mount) and private network addresses. If the chosen
+  Step E path requires code changes outside Task 15 (e.g. split worker roles or
+  authenticated private HTTP preview fetch), that adaptation is a required gate
+  blocker/follow-up recorded as PENDING until implemented, reviewed and validated.
 - Wasabi Singapore staging bucket (`hmcc-film-originals-staging` or separate approved
   test bucket) and staging Backblaze B2 bucket (`hmcc-film-backup-staging`).
 - Host tools: Docker Engine + Compose v2, PHP 8.5 CLI inside the ResourceSpace
@@ -291,6 +318,9 @@ with List/Head/Get PASS and PUT/DELETE denial probes HTTP 403; TLS verified.
 1. Provision the staging DO Droplet in Singapore with the production ResourceSpace
    11.x image/version and PHP 8.5; attach the DO Block Storage volume and mount it at
    `/srv/resourcespace` (filestore, previews, temp; owned by the web user).
+   Provision the separate 4 vCPU / 32 GB staging worker droplet (same private
+   network/region) for local Ollama with **no** app block-volume mount, per the
+   topology requirements in §3 and Step E/B3.
 2. Deploy ResourceSpace 11.x + MariaDB + official `clip`/`faces` sidecars + local
    Ollama test worker using the same Compose/runbook steps as production
    ([`docs/operations-runbook.md`](../docs/operations-runbook.md)). Do not configure
@@ -352,7 +382,7 @@ mode-600 env files; never pass secrets as CLI flags):
 | --- | --- |
 | Validator (`validate_object_storage.php`) | `S3_ENDPOINT=https://s3.ap-southeast-1.wasabisys.com`, `S3_REGION=ap-southeast-1`, `S3_BUCKET=<staging-bucket>`, `S3_ACCESS_KEY` / `S3_SECRET_KEY` (env only), optional `S3_ADDRESSING_STYLE=path|virtual`, `--prefix`, `--key` (read-only) |
 | ResourceSpace app/plugin | plugin's actual config keys discovered/recorded for bucket, region/endpoint, addressing/path-style, originals prefix/key layout, app key/secret (mode-600 file outside git), local filestore/preview path on the block volume; config changes in `include/config.php`/plugin config only |
-| Worker (`hmcc-worker`) | `HMCC_S3_ENDPOINT`, `HMCC_S3_BUCKET`, `HMCC_S3_ACCESS_KEY` / `HMCC_S3_SECRET_KEY` (read-only key), `HMCC_S3_PREFIX=original/`, `HMCC_FILESTORE_PATH=/srv/resourcespace/filestore`, `HMCC_FILESTORE_SCRAMBLE_KEY`, `HMCC_FILESTORE_EVENSPREAD=true`; local `HMCC_DB_*`, `HMCC_CLIP_URL`, `HMCC_FACES_URL`, `HMCC_OLLAMA_URL`/`HMCC_OLLAMA_ALLOWED_HOSTS` (private only) |
+| Worker (`hmcc-worker`) | `HMCC_S3_ENDPOINT`, `HMCC_S3_BUCKET`, `HMCC_S3_ACCESS_KEY` / `HMCC_S3_SECRET_KEY` (read-only key), `HMCC_S3_PREFIX=original/`, `HMCC_FILESTORE_PATH` (read-only DO block preview mount **only where the approved Step E placement/path provides it**, e.g. approved W1 co-location on the app droplet; not available on the separate worker droplet), `HMCC_FILESTORE_SCRAMBLE_KEY`, `HMCC_FILESTORE_EVENSPREAD=true`; local `HMCC_DB_*`, `HMCC_CLIP_URL`, `HMCC_FACES_URL`, `HMCC_OLLAMA_URL`/`HMCC_OLLAMA_ALLOWED_HOSTS` (private only) |
 
 ```bash
 # 1) Validate the app key against staging Wasabi (write-mode gate, no secrets printed):
@@ -372,8 +402,9 @@ docker exec -e S3_ENDPOINT -e S3_REGION -e S3_BUCKET -e S3_ACCESS_KEY -e S3_SECR
   resourcespace11 php /tmp/validate_object_storage.php --read-only \
     --key <discovered-wasabi-object-key> --json > /var/backups/hmcc/staging-object-<ref>.json
 
-# 3) Verify the worker path (preview local + original Wasabi read-only) via the
-#    S3Storage.open_original snippet in Step E (uses HMCC_* env + local filestore).
+# 3) Verify the worker path (approved Step E preview-access path; local filestore
+#    read-only only if W1 co-located worker on app droplet; original Wasabi
+#    read-only via the S3Storage.open_original snippet in Step E).
 ```
 
 Record the discovered ResourceSpace→Wasabi key layout in the evidence log and compare
@@ -453,18 +484,78 @@ not expose bucket credentials or public bucket URLs.
 
 ---
 
-## 8. Step E — Worker read-only access and media analysis
+## 8. Step E — Worker read-only access, worker placement/preview access, and media analysis
 
-Worker configuration (see `deploy/.env.example`): previews come from the local
-filestore (`HMCC_FILESTORE_PATH`, read-only mount of DO block volume), originals come
-from Wasabi via `S3Storage` with **read-only** credentials (`HMCC_S3_ENDPOINT`,
-`HMCC_S3_BUCKET`, `HMCC_S3_ACCESS_KEY`, `HMCC_S3_SECRET_KEY`, `HMCC_S3_PREFIX`,
-`HMCC_FILESTORE_SCRAMBLE_KEY`). The worker uses boto3 (`boto3==1.35.76` in the worker
+### 8.1 Required gate finding/decision — worker placement and preview access (PENDING — staging validation required (not executed locally))
+
+**Finding:** The current `hmcc-worker` is one internal Python container that claims all
+job types (`analyze_item`, `group_duplicates`, `detect_faces_item`, `cluster_faces`,
+`suggest_actions`; see `worker/hmcc_worker/main.py`). `build_context()` creates one
+`S3Storage` (a subclass of `LocalFilestoreStorage`) with
+`filestore_root=config.filestore_path`; media jobs resolve previews with
+`ctx.storage.preview_path(resource_id, ...)` from local filestore (falling back to
+original frames in places) and read originals with `ctx.storage.open_original(...)`
+from Wasabi read-only. Current code has **no remote HTTP preview fetch and no
+object-storage preview cache**.
+
+**Locked production topology:**
+
+- The main DigitalOcean app droplet (8 vCPU / 32 GB) runs ResourceSpace, MariaDB,
+  `clip`, `faces`, reverse proxy and holds previews on its **single-attach** 1.5 TB DO
+  Block Storage volume (for example `/srv/resourcespace/filestore`).
+- The separate DigitalOcean CPU worker droplet (4 vCPU / 32 GB) runs local Ollama and
+  may host action/worker processing. It **cannot mount** the app droplet's
+  single-attach block volume.
+- Therefore a `hmcc-worker` placed on the separate worker droplet cannot read previews
+  from local `HMCC_FILESTORE_PATH`. A staging host that co-locates the worker with the
+  app droplet so local previews happen to exist masks this production failure and
+  **must not pass Step E**.
+
+**Required decision/validation before sign-off:** choose, approve, implement/adapt if
+needed, and validate one production-topology preview-access path. Status until then:
+**PENDING — staging validation required (not executed locally)**. Do not silently
+change the locked architecture; record the chosen option, tradeoffs, approval, any
+code/config changes and staging evidence in row E0.
+
+| Option | Production preview access | Changes / risks / staging validation |
+| --- | --- | --- |
+| **W1. Co-locate single `hmcc-worker` on main app droplet** (Ollama stays on separate worker droplet) | Worker reads local DO block previews read-only + Wasabi originals read-only; calls local Ollama on the separate internal worker droplet over the private network (`HMCC_OLLAMA_URL`/`HMCC_OLLAMA_ALLOWED_HOSTS`). | No remote preview code path required, but this is an explicit worker-placement decision to document/approve (does not move Ollama). Risk: CPU/RAM/disk contention with ResourceSpace/MariaDB/CLIP/faces on the 8 vCPU/32 GB droplet during analysis/backfill; staging must run the worker on the app droplet with the separate Ollama droplet and benchmark contention/throughput. Keep read-only mount/keys and local-only Ollama. |
+| **W2. Split worker responsibilities** (analysis/face/duplicate worker on main app droplet with local previews; action worker on separate Ollama droplet) | Main worker uses local block previews; the separate action/worker still needs previews (current `suggest_actions` calls `preview_path` + `open_original`), so it also needs W3/W4 or another approved preview path. | Requires code/config support to select job types/roles per worker (current single container claims all `JOB_HANDLERS`); this is a code adaptation outside Task 15 and a required gate blocker/PENDING until implemented, reviewed and validated. Test each role and queue ownership. |
+| **W3. Keep worker on separate worker droplet and add private authenticated HTTP preview fetch from app droplet** | Worker fetches previews from the app droplet over the private network/TLS (e.g. short-lived signed/token-gated preview endpoint streaming to tmpfs) and reads originals read-only from Wasabi. | Requires worker + ResourceSpace/plugin endpoint code, authentication/authorization/security review, private routing, TLS, size/timeout/retry limits and failure handling; code adaptation outside Task 15 is a required gate blocker/PENDING. Must prove no public exposure, no external transfer, previews still live on DO block volume, and that the worker never writes ResourceSpace files. |
+| **W4. Store/serve preview cache in object storage for worker access** | Worker reads previews from an object-storage preview cache (e.g. Wasabi/other S3) read-only; originals remain Wasabi. | Changes the locked "previews local on DO block volume" architecture, backup/cost and privacy model; requires explicit architecture decision/approval and updated storage gate. Not assumed; must not be switched silently. Validate cache consistency, regeneration, egress/cost, deletion and backup implications. |
+
+Other paths (for example a private NFS share from the app droplet) require the same
+explicit decision, security review and staging validation; do not add infrastructure
+silently.
+
+**Staging topology required for Step E:** provision the staging main app droplet +
+single-attach block volume **and** the separate 4 vCPU / 32 GB worker droplet with
+local Ollama and **no app block-volume mount** (no NFS/shared preview emulation unless
+it is the chosen, approved W-option being tested). Do not validate Step E on a
+single-host/co-located setup that hides the separate-droplet constraint. If W1 is
+chosen, record that placement decision and benchmark contention with the separate
+Ollama droplet; if W2/W3/W4 is chosen, implement/review the required code adaptation
+(outside Task 15) and validate from the separate worker droplet. Until a path is
+chosen and implemented/validated, Step E **cannot pass** and the gate is blocked
+(PENDING).
+
+### 8.2 Read-only originals, config and other staging risks
+
+Worker configuration (see `deploy/.env.example`): originals come from Wasabi via
+`S3Storage` with **read-only** credentials (`HMCC_S3_ENDPOINT`, `HMCC_S3_BUCKET`,
+`HMCC_S3_ACCESS_KEY`, `HMCC_S3_SECRET_KEY`, `HMCC_S3_PREFIX`); previews currently come
+from `HMCC_FILESTORE_PATH` (read-only mount of DO block volume) / `HMCC_FILESTORE_SCRAMBLE_KEY`
+only where the chosen W-option provides that local preview access; W2/W3/W4 require
+the corresponding adaptation. The worker uses boto3 (`boto3==1.35.76` in the worker
 image; no external AI). `hmcc_worker/storage.py` `S3Storage.open_original(resource_id)`
-reads the original; `preview_path()` resolves previews locally.
+reads the original; `preview_path()` resolves previews from local filestore.
 
 **Important staging checks/risks to settle in this step:**
 
+- **Worker placement/preview access (E0):** resolve the required decision above on
+  production-like staging (separate worker droplet without block-volume mount);
+  record option, approval, code patch path/version and test output. This is a gate
+  blocker/PENDING until resolved.
 - **Key mapping:** `S3Storage._original_key()` uses `meta.get("s3_key")` if present,
   otherwise `HMCC_S3_PREFIX` + ResourceSpace scrambled original filename
   (`<ref>_<md5(ref+key)[:15]>.<ext>` or unscrambled `<ref>.<ext>`). Current
@@ -478,31 +569,35 @@ reads the original; `preview_path()` resolves previews locally.
   occurs, record it as a failing/pending issue that needs a worker config/code fix and
   retest. Do not bypass with credentials that are not read-only.
 - **Read-only enforcement:** run the validator `--read-only` with the worker key and
-  record List/Head/Get PASS and PUT/DELETE 403 probes PASS. Review the Wasabi policy.
-  Optionally, verify boto3 `put_object`/`delete_object` against a random
+  record List/Head/Get PASS and PUT/DELETE 403 probes PASS. Read-only GetObject is
+  streamed/hashed by the validator (not buffered in memory); pass a higher `--timeout`
+  (for example `--timeout 300`) when checking large originals. Review the Wasabi
+  policy. Optionally, verify boto3 `put_object`/`delete_object` against a random
   `hmcc-storage-gate/` probe key raise AccessDenied — never delete an existing object.
 
-Worker smoke snippet (run inside the worker container/staging environment with
-`deploy/.env` loaded; use a staging resource ref whose original is in Wasabi; adjust
-to the staging container/compose command):
+### 8.3 Worker smoke test and media analysis
+
+First prove original read-only access from the **separate worker droplet** (which has
+no app preview block mount), and record that local previews are unavailable there
+under current code (this is the E0 finding, not a pass):
 
 ```bash
 # Precheck the worker's read-only key from the ResourceSpace container:
 docker exec -e S3_ENDPOINT -e S3_REGION -e S3_BUCKET -e S3_ACCESS_KEY -e S3_SECRET_KEY \
   resourcespace11 php /tmp/validate_object_storage.php --read-only \
-    --prefix original/ --key <wasabi-original-key> --json > /var/backups/hmcc/storage-gate-worker-ro.json
+    --prefix original/ --key <wasabi-original-key> --timeout 300 --json \
+    > /var/backups/hmcc/storage-gate-worker-ro.json
 
-# Read original via S3Storage.open_original and preview locally (no writes):
+# Read original via S3Storage.open_original on the separate worker droplet (no app block mount):
 docker compose -f deploy/docker-compose.worker.yml run --rm --no-deps hmcc-worker \
   python - <<'PY'
-import hashlib, io, os
+import hashlib, os, socket
 from hmcc_worker.config import Config
 from hmcc_worker import db
 from hmcc_worker.storage import S3Storage
 
 cfg = Config.from_env()
 assert cfg.s3_bucket and cfg.s3_access_key and cfg.s3_secret_key, "S3 env missing"
-assert cfg.filestore_path.is_dir(), f"local filestore missing: {cfg.filestore_path}"
 conn = db.connect(cfg)
 storage = S3Storage(
     filestore_root=cfg.filestore_path,
@@ -516,39 +611,62 @@ storage = S3Storage(
     secret_key=cfg.s3_secret_key,
 )
 rid = int(os.environ["HMCC_GATE_RESOURCE_REF"])
+digest = hashlib.sha256()
+total = 0
 with storage.open_original(rid) as handle:
-    data = handle.read()
-print("original_bytes", len(data), "original_sha256", hashlib.sha256(data).hexdigest())
-print("expected_key", storage._original_key(rid))
+    while True:
+        chunk = handle.read(1024 * 1024)
+        if not chunk:
+            break
+        digest.update(chunk)
+        total += len(chunk)
 preview = storage.preview_path(rid, "scr")
-print("preview_path", preview, "exists_locally", preview.is_file())
+print("worker_host", socket.gethostname())
+print("original_bytes", total, "original_sha256", digest.hexdigest())
+print("expected_key", storage._original_key(rid))
+print("preview_path", preview, "preview_exists_locally", preview.is_file())
+print("filestore_dir_exists", cfg.filestore_path.is_dir())
 # Compare printed SHA-256 to the fixture/Wasabi object recorded in Step C/D.
+# On the separate worker droplet without the app block mount, preview_exists_locally
+# MUST be false under current code: record as E0 finding; current local-preview jobs
+# fail until an approved W1/W2/W3/W4 path is implemented and validated.
 PY
 ```
 
-(If `HMCC_GATE_RESOURCE_REF` must be set, export it for the test command; never print
-credentials.)
+(If `HMCC_GATE_RESOURCE_REF` is required, export it for the test command; never print
+credentials. For W1 co-located worker on the app droplet, run the same snippet there
+with the read-only block mount and record the separate Ollama droplet endpoint; for
+W3/W2/W4, run the adapted worker test from the separate worker droplet and verify the
+preview fetched via the approved path.)
 
-Then run media analysis against a disposable staging item using the real worker job
-pipeline (for example enqueue/run `analyze_item`, `detect_faces_item`,
-`group_duplicates`, `suggest_actions` or use the staging review flow; inspect
-`hmcc_job` results/`analysis_state` and worker logs). Confirm:
+After the approved E0 path is in place, run media analysis against a disposable
+staging item using the real worker job pipeline on the production-like topology (for
+example enqueue/run `analyze_item`, `detect_faces_item`, `group_duplicates`,
+`suggest_actions` or use the staging review flow; inspect `hmcc_job`
+results/`analysis_state` and worker logs). Confirm:
 
-- worker reads previews locally and originals from Wasabi using only the read-only
-  key; no write/delete to Wasabi occurs;
+- worker reads originals from Wasabi using only the read-only key (no write/delete to
+  Wasabi occurs) and reads previews via the approved E0 path — local block mount only
+  for approved W1 co-location, or authenticated private fetch/cache for W2/W3/W4;
+  previews remain on DO block volume, not silently moved to object storage;
 - `clip`/`faces` sidecars and Ollama calls stay on local/private endpoints (no
   external AI requests); `HMCC_OLLAMA_ALLOWED_HOSTS` contains only private hostnames;
 - analysis completes (or records expected HEIC/RAW/video limitations) and job/audit
   state is as designed; logs contain no secrets;
 - test worker behaviour if Wasabi is unreachable/read-only key invalid on staging
   (job fails/retries with visible error, never writes/deletes originals, never leaks
-  credentials).
+  credentials) and, for W3/W4, preview-fetch failure/timeout behaviour.
 
-**Pass criteria E:** read-only key passes validator read-only incl. denial probes;
-`S3Storage.open_original` returns byte-identical original (SHA-256 matches fixture);
-preview path resolves to the DO block volume; key mapping and boto3 region verified
-and recorded; media analysis succeeds on local sidecars/Ollama with no external AI;
-failure handling recorded.
+**Pass criteria E:** E0 worker placement/preview-access decision is documented,
+approved and validated on production-like staging (separate worker droplet with no
+app block-volume mount; W1 co-location only if explicitly chosen/approved with
+separate Ollama droplet and contention benchmark; W2/W3/W4 code adaptations
+implemented/reviewed/validated; no co-located staging shortcut); read-only key passes
+validator read-only incl. denial probes; `S3Storage.open_original` returns
+byte-identical original (SHA-256 matches fixture) from production-topology worker;
+preview access works via the approved E0 path and previews remain local on the DO block
+volume; key mapping and boto3 region verified and recorded; media analysis succeeds
+on local/private sidecars/Ollama with no external AI; failure handling recorded.
 
 ---
 
@@ -617,8 +735,9 @@ set -a; . /etc/hmcc/backup.env; set +a
 ```
 
 3. Verify: encrypted DB archive exists in B2 under `hmcc-backups/db/`, starts with age
-   format, decrypts with the age identity (test to temp/`/dev/null`; never print
-   secrets), and is non-empty. Verify originals copied to B2 under
+   format, decrypts with the age identity and is non-empty. Verify decrypt + gzip
+   integrity by streaming to `gzip -t` without writing a plaintext file; never print
+   secrets. Verify originals copied to B2 under
    `$ORIGINALS_PREFIX` (default `hmcc-originals`) with matching counts and checksums;
    record duration, bytes, RPO, files count. Example:
 
@@ -627,8 +746,12 @@ rclone size wasabi:$WASABI_BUCKET
 rclone size b2:$B2_BUCKET/$ORIGINALS_PREFIX
 rclone check wasabi:$WASABI_BUCKET b2:$B2_BUCKET/$ORIGINALS_PREFIX --checksum --one-way
 rclone lsf b2:$B2_BUCKET/hmcc-backups/db --files-only | tail
-# Decrypt check to temp file then remove (never leave plaintext dump around):
-age -d -i /etc/hmcc/age-identity.txt /tmp/staging-db.age > /tmp/decrypted.sql && head -c 64 /tmp/decrypted.sql && rm -f /tmp/decrypted.sql
+# Verify decryption and gzip integrity by streaming; no plaintext temp file is written:
+age -d -i /etc/hmcc/age-identity.txt /tmp/staging-db.age | gzip -t
+# If inspecting a prefix is needed, stream only the first bytes (no temp file):
+age -d -i /etc/hmcc/age-identity.txt /tmp/staging-db.age | head -c 64; echo
+# If any temporary plaintext is ever unavoidable, use `umask 077`, a private temp dir
+# and a trap to remove it on every exit; prefer the streaming checks above.
 ```
 
 4. Confirm no `rclone sync`/delete ran against B2 and re-running backup is append-only/
@@ -656,7 +779,8 @@ production bucket). Then run:
     import the dump, point staging ResourceSpace at restored DB + restored object
     storage bucket, deploy plugin/worker, and verify search, preview generation
     (on local block volume), original download SHA-256, worker read-only original
-    read and analysis. Record RPO/RTO and any manual steps.
+    read and analysis via the approved Step E worker placement/preview-access path.
+    Record RPO/RTO and any manual steps.
 - Document the **quarterly restore drill** requirement in the runbook/ops calendar:
   restore latest encrypted DB dump (temp DB) + sample/all B2→fresh storage restore,
   verify search/previews/downloads, record RPO/RTO, owner and evidence path; repeat
@@ -811,11 +935,11 @@ recorded before production migration.
 
 ## 14. Local static and offline verification results (not staging evidence)
 
-These local checks were actually run on 2026-12-19 while writing this gate. They
-verify the validator script and docs only; **they do not execute any staging,
-Wasabi, S3, DO or B2 validation and do not satisfy the gate.** All real staging rows
-above remain PENDING. The demo database/config and ResourceSpace core were not
-modified.
+These local checks were actually run on 2026-12-19 while writing this gate and
+re-verified after the review hardening changes. They verify the validator script and
+docs only; **they do not execute any staging, Wasabi, S3, DO or B2 validation and do
+not satisfy the gate.** All real staging rows above remain PENDING. The demo
+database/config and ResourceSpace core were not modified.
 
 Environment: host has no `php` binary; Docker container `resourcespace11` runs
 **PHP 8.5.12 (cli)** with `curl`, `openssl`, `hash`, `json`, `SimpleXML` loaded.
@@ -827,23 +951,27 @@ No external network/S3/Wasabi calls were made.
 | Local check | Command (inside `resourcespace11` unless noted) | Result |
 | --- | --- | --- |
 | PHP syntax lint | `php -l /tmp/validate_object_storage.php` | PASS — no syntax errors |
-| Help output | `php /tmp/validate_object_storage.php --help` | PASS — exit 0, help documents env-only secrets, options, examples |
-| Offline self-test (no network) | `php /tmp/validate_object_storage.php --self-test` | PASS — exit 0, 19/19 checks PASS: AWS SigV4 GET Object and ListObjects public vectors, URI/query encoding, PHP/curl/hash checks, config env/CLI parsing, loopback/external HTTP endpoint policy, redaction, missing-config failure, read-only key/prefix rules, credential CLI flag rejection |
+| Help output | `php /tmp/validate_object_storage.php --help` | PASS — exit 0, help documents PHP >= 8.1, env-only secrets, streaming read-only GET/timeout, loopback policy, ambient proxy disabled, options, examples |
+| Offline self-test (no network) | `php /tmp/validate_object_storage.php --self-test` | PASS — exit 0, 21/21 checks PASS: AWS SigV4 GET Object and ListObjects public vectors, URI/query encoding, PHP >= 8.1/curl/hash checks, config env/CLI parsing, secret/UTF-8 redaction, external HTTP and loopback look-alike (`127.example.com`) rejection, missing-config failure, read-only key/prefix rules, virtual loopback rejection, credential CLI flag rejection |
 | Missing-config fail | `php /tmp/validate_object_storage.php --dry-run` (no S3 env) | PASS — exit 2, lists missing `S3_ENDPOINT/S3_REGION/S3_BUCKET/S3_ACCESS_KEY/S3_SECRET_KEY` |
-| External HTTP rejection | `php /tmp/validate_object_storage.php --dry-run` with `S3_ENDPOINT=http://s3.ap-southeast-1.wasabisys.com` | PASS — exit 2, plain HTTP rejected for non-loopback |
+| External HTTP rejection | `php /tmp/validate_object_storage.php --dry-run` with `S3_ENDPOINT=http://s3.ap-southeast-1.wasabisys.com` and with `http://127.example.com:9000` | PASS — exit 2, plain HTTP rejected for non-loopback and look-alike hostname |
 | Dry-run redaction/config | `php /tmp/validate_object_storage.php --dry-run --prefix test-gate/ --json` with dummy env | PASS — exit 0, JSON config has only `present (redacted)` for credentials, key/prefix planned, no network |
 | Read-only requires key/prefix | `php /tmp/validate_object_storage.php --read-only --dry-run` with dummy env | PASS — exit 2, requires `--key` or `--prefix` |
-| Synthetic loopback mock only (not S3/staging) | `php /tmp/validate_object_storage.php --prefix synthetic-local-test --json` against `http://127.0.0.1:18080` mock | PASS — exit 0, 8 ops/9 checks (Put/Head/Get SHA-256/Range/List/Delete/post-delete 404), clearly synthetic local only |
-| Synthetic loopback mock `--keep` | same mock with `--prefix original --keep` | PASS — exit 0, 5 ops/7 checks, retained key reported, no delete |
-| Synthetic loopback mock read-only | same mock `--read-only --prefix original/` with mock read-only key | PASS — exit 0, 5 ops/5 checks incl. PUT/DELETE 403 denial probes |
-| Synthetic loopback mock writable-key negative | same mock `--read-only` with mock writable key | PASS — exit 1, fails `read_only_put_denied`, reports critical probe object and does not delete it in read-only mode |
+| Synthetic loopback mock only (not S3/staging) | `php /tmp/validate_object_storage.php --prefix synthetic-local-test --json` against `http://127.0.0.1:18080` mock, with `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` set to a closed loopback port | PASS — exit 0, 8 ops/9 checks (Put/Head/Get SHA-256/Range/List/Delete/post-delete 404); ambient proxies ignored; clearly synthetic local only |
+| Synthetic loopback mock `--keep` | same mock with `--prefix original --keep` | PASS — exit 0, 5 ops/7 checks, retained key/note reported, no delete |
+| Synthetic loopback mock read-only (prefix discovery) | same mock `--read-only --prefix original/` with mock read-only key | PASS — exit 0, 5 ops/6 checks (`list_xml_parsed`, `discovered_key`, `head_content_length_present`, `get_length_matches_head`, `read_only_put_denied`, `read_only_delete_denied`); GetObject streamed/hashed (`streamed_hash=sha256`, bytes match) incl. PUT/DELETE 403 probes |
+| Synthetic loopback mock read-only (`--key` given) | same mock `--read-only --prefix original/ --key <discovered-key>` | PASS — exit 0, 5 ops/5 checks (no `discovered_key`) incl. PUT/DELETE 403 probes |
+| Synthetic loopback mock writable-key negative | same mock `--read-only --prefix original/` with mock writable key | PASS — exit 1, ops include `ReadOnlyPutDeniedProbe` HTTP 200 FAIL, `read_only_put_denied` FAIL with CRITICAL probe-object message and key-rotation guidance; script does not delete in read-only mode |
+| Synthetic loopback mock ambiguous PUT cleanup | mock mode returns HTTP 504 after storing probe payload | PASS — exit 1, `put_ambiguous=true`, `cleanup_attempted=true`, `cleanup_ok=true`, `cleanup_reason=ambiguous_put`, ops `PutObject` 504 + `CleanupDeleteObject` 204; mock store empty afterward |
+| Synthetic loopback mock `--keep` early failure | mock mode returns HTTP 500 on PUT with `--keep` | PASS — exit 1, ops `PutObject` 500 only; `retained_key` and keep note reported early; no cleanup attempted |
 
 Pending staging list (all **PENDING — staging validation required (not executed
 locally)**): every item in Steps A–J and every evidence row in §15, including real
 Wasabi bucket/key setup, ResourceSpace 11 + `s3_storage`/`s3fs` integration validation
-and plugin patch, upload/preview/download/worker/delete checks, B2 backup/restore,
-11 TB sizing/latency, Cloudflare large-upload path, and security/privacy/licensing/
-PDPO sign-off.
+and plugin patch, upload/preview/download, **worker placement/preview-access decision
+and production-topology validation**, delete checks, B2 backup/restore, 11 TB
+sizing/latency, Cloudflare large-upload path, and security/privacy/licensing/PDPO
+sign-off.
 
 ---
 
@@ -865,6 +993,9 @@ required (not executed locally)**.
 | Integration option (A s3_storage / B s3fs / C equivalent) | PENDING |
 | Plugin/adaptation source, commit/patch path | PENDING |
 | Proof no core/official plugin modified | PENDING (diff/checksum path) |
+| Staging topology (main app droplet + block volume + separate 4 vCPU/32 GB Ollama worker droplet with no block mount) | PENDING |
+| Worker placement/preview-access decision (Step E: W1/W2/W3/W4 or approved alternative) | PENDING |
+| Worker/plugin adaptation patch/version (if W2/W3/W4 or other code change) | PENDING |
 | Wasabi bucket / region / endpoint | PENDING (`ap-southeast-1`, `https://s3.ap-southeast-1.wasabisys.com`) |
 | Addressing style (path/virtual) | PENDING |
 | Originals prefix / key mapping rule | PENDING |
@@ -887,8 +1018,9 @@ evidence files, screenshots/log excerpts (secrets redacted) under the evidence p
 | A1 | Wasabi SG bucket private; region/endpoint; versioning/object lock/lifecycle/90-day min recorded; CORS not needed; TLS | PENDING | PENDING | PENDING | PENDING | PENDING | **PENDING — staging validation required (not executed locally)** | PENDING | PENDING | PENDING |
 | A2 | Separate app key least-privilege; validator write-mode PASS | PENDING | PENDING | PENDING | PENDING | `validate_object_storage.php` (app key) JSON | **PENDING — staging validation required (not executed locally)** | PENDING | PENDING | PENDING |
 | A3 | Separate worker read-only key; validator `--read-only` PASS incl. PUT/DELETE 403 | PENDING | PENDING | PENDING | PENDING | `validate_object_storage.php --read-only` JSON | **PENDING — staging validation required (not executed locally)** | PENDING | PENDING | PENDING |
-| B1 | RS11 production-like staging stack on DO droplet + block volume + chosen Wasabi integration | PENDING | PENDING | PENDING | PENDING | staging deploy/config notes; patch path | **PENDING — staging validation required (not executed locally)** | PENDING | PENDING | PENDING |
+| B1 | RS11 production-like staging stack on DO droplet + block volume + chosen Wasabi integration + separate 4 vCPU/32 GB Ollama worker droplet (no app block mount) | PENDING | PENDING | PENDING | PENDING | staging deploy/topology notes; patch path | **PENDING — staging validation required (not executed locally)** | PENDING | PENDING | PENDING |
 | B2 | Originals in Wasabi, previews/renditions local on DO block; no core/official plugin modifications | PENDING | PENDING | PENDING | PENDING | find/list/diff output | **PENDING — staging validation required (not executed locally)** | PENDING | PENDING | PENDING |
+| B3 | Staging topology mirrors locked production: separate worker droplet without app block-volume mount (co-located host does not qualify) | PENDING | PENDING | PENDING | PENDING | host/mount/network evidence | **PENDING — staging validation required (not executed locally)** | PENDING | PENDING | PENDING |
 | C1 | JPG upload: original Wasabi key/checksum/metadata; preview local | PENDING | PENDING | PENDING | PENDING | RS upload + validator read-only JSON + SQL/files | **PENDING — staging validation required (not executed locally)** | PENDING | PENDING | PENDING |
 | C2 | HEIC upload: original Wasabi; preview limitation recorded | PENDING | PENDING | PENDING | PENDING | RS upload + preview check/log | **PENDING — staging validation required (not executed locally)** | PENDING | PENDING | PENDING |
 | C3 | RAW upload: original Wasabi; preview limitation recorded | PENDING | PENDING | PENDING | PENDING | RS upload + preview check/log | **PENDING — staging validation required (not executed locally)** | PENDING | PENDING | PENDING |
@@ -896,9 +1028,10 @@ evidence files, screenshots/log excerpts (secrets redacted) under the evidence p
 | C5 | Object key mapping, metadata, size/SHA-256 match; no persisted local original | PENDING | PENDING | PENDING | PENDING | SQL + validator JSON + find | **PENDING — staging validation required (not executed locally)** | PENDING | PENDING | PENDING |
 | D1 | Download JPG via RS returns byte-identical original (SHA-256) | PENDING | PENDING | PENDING | PENDING | download + `sha256sum` output | **PENDING — staging validation required (not executed locally)** | PENDING | PENDING | PENDING |
 | D2 | Download HEIC/RAW/MP4 via RS returns byte-identical originals (SHA-256) | PENDING | PENDING | PENDING | PENDING | download + `sha256sum` output | **PENDING — staging validation required (not executed locally)** | PENDING | PENDING | PENDING |
-| E1 | Worker `S3Storage.open_original` reads original from Wasabi read-only; SHA-256 matches; preview local | PENDING | PENDING | PENDING | PENDING | worker snippet output + paths | **PENDING — staging validation required (not executed locally)** | PENDING | PENDING | PENDING |
+| E0 | Worker placement/preview-access decision (W1 co-located worker + remote Ollama / W2 split roles / W3 private authenticated HTTP preview fetch / W4 approved object preview cache) approved, implemented/adapted if needed, and validated on production-like topology; current local-preview path fails on separate worker droplet without block mount | PENDING | PENDING | PENDING | PENDING | decision record + topology + code adaptation (if any) + tests | **PENDING — staging validation required (not executed locally)** | PENDING | PENDING | PENDING |
+| E1 | Worker read-only original access from Wasabi (`S3Storage.open_original`, streamed SHA-256 matches fixture) from production-topology worker; preview access works via approved E0 path (not local block mount on separate worker) | PENDING | PENDING | PENDING | PENDING | worker snippet output + paths/patch | **PENDING — staging validation required (not executed locally)** | PENDING | PENDING | PENDING |
 | E2 | Worker key cannot upload/delete (403); key policy verified | PENDING | PENDING | PENDING | PENDING | validator `--read-only` JSON | **PENDING — staging validation required (not executed locally)** | PENDING | PENDING | PENDING |
-| E3 | Media analysis (CLIP/faces/duplicate/action) uses local previews + Wasabi original read-only; no external AI | PENDING | PENDING | PENDING | PENDING | `hmcc_job`/logs/network check | **PENDING — staging validation required (not executed locally)** | PENDING | PENDING | PENDING |
+| E3 | Media analysis (CLIP/faces/duplicate/action) on production-like topology uses approved E0 preview path + Wasabi original read-only; no external AI | PENDING | PENDING | PENDING | PENDING | `hmcc_job`/logs/network check | **PENDING — staging validation required (not executed locally)** | PENDING | PENDING | PENDING |
 | F1 | Delete rejected/quarantined disposable resource via core delete removes Wasabi object + local previews/cache; no orphan; audit | PENDING | PENDING | PENDING | PENDING | before/after listing/HEAD + find + audit/SQL | **PENDING — staging validation required (not executed locally)** | PENDING | PENDING | PENDING |
 | G1 | `scripts/backup.sh` Wasabi→B2 checksum/count/duration; DB archive encrypted uploaded | PENDING | PENDING | PENDING | PENDING | backup.sh log + rclone size/check | **PENDING — staging validation required (not executed locally)** | PENDING | PENDING | PENDING |
 | G2 | `scripts/restore_smoke.sh` restores encrypted DB dump temp DB | PENDING | PENDING | PENDING | PENDING | restore_smoke output | **PENDING — staging validation required (not executed locally)** | PENDING | PENDING | PENDING |
@@ -934,19 +1067,25 @@ Attach raw JSON/logs under the evidence path and keep secrets excluded.
 2. ResourceSpace 11 staging option (A `s3_storage` adaptation, B `s3fs`, or approved C)
    is reproducible: exact plugin/patch/config recorded; **core and official plugins
    unmodified**; originals in Wasabi; previews on DO block volume.
-3. Validator app-key write-mode PASS and worker read-only mode PASS including PUT/
+3. **Worker placement/preview-access gate (E0/B3) resolved:** staging mirrors locked
+   production topology (main app droplet + single-attach DO block previews + separate
+   4 vCPU/32 GB worker droplet without block mount); chosen W1/W2/W3/W4 or alternative
+   path documented, approved, implemented/adapted if needed (W2/W3/W4 code changes
+   reviewed/tested) and validated from the production-like worker placement. A
+   co-located staging shortcut cannot satisfy this item.
+4. Validator app-key write-mode PASS and worker read-only mode PASS including PUT/
    DELETE 403; download originals byte-identical (SHA-256); delete leaves no active
    Wasabi orphan and cleans local previews/cache.
-4. Backup/restore (`scripts/backup.sh`, `scripts/restore_smoke.sh`, B2 restore to fresh
+5. Backup/restore (`scripts/backup.sh`, `scripts/restore_smoke.sh`, B2 restore to fresh
    MinIO/separate bucket, full verification of search/previews/downloads) passes;
    quarterly drill documented.
-5. 11 TB sizing/latency/throughput/multipart/cost and DB/vector/preview disk measured
+6. 11 TB sizing/latency/throughput/multipart/cost and DB/vector/preview disk measured
    and accepted; Cloudflare large-upload path validated; WAF/TLS/origin firewall and
    PHP/Apache limits validated.
-6. Security/privacy gates: no external AI, worker read-only, least-privilege keys and
+7. Security/privacy gates: no external AI, worker read-only, least-privilege keys and
    rotation, audit, InsightFace licensing cleared, PDPO/cross-border approval recorded,
    error/rollback tested.
-7. Sign-off block completed by operations maintainer + FILM lead + privacy/PDPO owner
+8. Sign-off block completed by operations maintainer + FILM lead + privacy/PDPO owner
    (+ ResourceSpace admin as applicable), with witnesses and decision date.
 
 ### 16.2 Decision tree
@@ -967,9 +1106,15 @@ Start: gate not passed; 11 TB migration blocked.
   |         (dedicated-server benchmark §17 or revised storage §17.1) and obtain
   |         explicit approval before any architecture change; never silently switch.
   |
-  +-- Run C (upload formats/previews), D (download SHA-256), E (worker read-only +
-  |     analysis), F (delete/disposable), G (backup/restore), H (11 TB smoke),
-  |     I (Cloudflare large upload), J (security/privacy/licensing/PDPO/rollback)
+  +-- Run C (upload formats/previews), D (download SHA-256), E (worker placement/
+  |     preview-access decision E0 + read-only/analysis), F (delete/disposable),
+  |     G (backup/restore), H (11 TB smoke), I (Cloudflare large upload),
+  |     J (security/privacy/licensing/PDPO/rollback)
+  |     +-- For E/B3: staging must include separate 4 vCPU/32 GB Ollama worker
+  |         droplet with no app block-volume mount. Current worker local-preview path
+  |         fails there -> choose/approve/implement/validate W1/W2/W3/W4 (or alternative)
+  |         before E can pass. W2/W3/W4 remote preview code changes outside Task 15 are
+  |         required gate blockers/PENDING until implemented, reviewed and tested.
   |     +-- Any critical fail -> fix/integrate and retest on staging; STOP migration
   |         until all pass; if unfixable -> GATE FAIL + fallback decision §17.
   |

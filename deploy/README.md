@@ -18,16 +18,22 @@ troubleshooting) live in [`../docs/operations-runbook.md`](../docs/operations-ru
 
 - **App/DB/sidecars:** DigitalOcean Droplet, Singapore, 8 vCPU / 32 GB, Docker
   Compose running ResourceSpace 11.x, MariaDB, `clip`, `faces`, and
-  `hmcc-worker`.
+  `hmcc_workspace`. **Worker placement/preview access is an open Step E gate
+  decision:** `hmcc-worker` is not assumed on the main droplet or separate
+  droplet until resolved (see below and `STORAGE_GATE.md` Step E).
 - **Preview/cache disk:** DigitalOcean Block Storage 1.5 TB attached to the
-  app droplet (previews/renditions/temp; regenerable, not offsite-backed up).
+  app droplet (single-attach; previews/renditions/temp; regenerable, not
+  offsite-backed up; cannot be mounted by a separate worker droplet).
 - **Originals:** Wasabi Hot Cloud Storage, Singapore, S3-compatible, ~12 TB,
   private bucket.
 - **Offsite backup:** Backblaze B2, ~12 TB originals copy + encrypted nightly
   MariaDB dumps.
 - **Action AI:** separate DigitalOcean local Ollama CPU worker (4 vCPU /
   32 GB), private network only. **No external AI provider and no media sent
-  outside church-controlled infrastructure.**
+  outside church-controlled infrastructure.** This separate droplet cannot
+  mount the app droplet's single-attach preview block volume; resolve the
+  `hmcc-worker` placement/preview-access path via `STORAGE_GATE.md` Step E
+  before sign-off (PENDING).
 - **Edge:** Cloudflare Free for DNS/proxy/WAF/TLS (plan a direct or chunked
   upload path for large RAW/video files because the free proxy request limit
   is ~100 MB).
@@ -92,6 +98,23 @@ ResourceSpace fields, nodes, collections, or files. Previews are read from
 the local filestore read-only; originals are read from Wasabi with read-only
 S3 credentials.
 
+**Worker placement / preview-access gate — PENDING — staging validation
+required (not executed locally):** the locked main app droplet holds previews
+on its single-attach DO block volume, while the separate 4 vCPU / 32 GB
+Ollama worker droplet cannot mount that volume. Current worker code expects
+previews at local `HMCC_FILESTORE_PATH` (and has no remote preview fetch); a
+worker on the separate droplet therefore cannot read previews locally. Before
+production, choose/approve/implement/validate the path per
+[`STORAGE_GATE.md`](STORAGE_GATE.md) Step E (for example: co-locate
+`hmcc-worker` on the main app droplet while Ollama remains on the separate
+private droplet with contention benchmark; split analysis/action worker
+roles with an adapted preview path; add authenticated private HTTP preview
+fetch; or an approved object-preview cache). W2/W3/W4 remote preview paths
+require code adaptation outside Task 15 and remain gate blockers/PENDING
+until implemented/reviewed/validated. Staging must mirror the locked
+two-droplet topology (separate worker droplet with no app block-volume
+mount); a co-located staging shortcut does not pass Step E.
+
 ```bash
 # On the production host, from the repository root (e.g. /srv/hmcc):
 cd /srv/hmcc
@@ -110,9 +133,12 @@ Key compose properties:
 - **No published ports.** `hmcc-worker` exposes no HTTP endpoint and is only
   attached to the private `rs-internal` (existing ResourceSpace DB/sidecar
   network) and `ollama-internal` networks.
-- **Read-only inputs.** Filestore is a read-only bind mount (`:ro`); worker
+- **Read-only inputs.** Filestore is a read-only bind mount (`:ro`) where the
+  approved Step E placement gives the worker local preview access; worker
   root filesystem is read-only with a `/tmp` tmpfs; S3 credentials must be
-  read-only Wasabi keys for the originals bucket.
+  read-only Wasabi keys for the originals bucket. The compose file's local
+  filestore bind mount does not make the app droplet's single-attach block
+  volume available on a separate worker droplet; see the placement gate above.
 - **Limits/logging.** CPU/memory limits, `cap_drop: ALL`, and JSON log
   rotation are configured in the compose file; tune via `.env`.
 - **Optional local Ollama:** the `ollama` service is behind the

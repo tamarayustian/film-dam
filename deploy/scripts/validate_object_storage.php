@@ -5,9 +5,9 @@ declare(strict_types=1);
 /**
  * HMCC FILM ResourceSpace 11 — S3-compatible object storage validation gate.
  *
- * Pure PHP + PHP curl/openssl (no AWS SDK). Validates a private Wasabi
- * Singapore bucket (or any S3-compatible endpoint) for the production
- * originals gate described in deploy/STORAGE_GATE.md.
+ * Pure PHP (requires PHP >= 8.1) + PHP curl/openssl (no AWS SDK).
+ * Validates a private Wasabi Singapore bucket (or any S3-compatible endpoint)
+ * for the production originals gate described in deploy/STORAGE_GATE.md.
  *
  * Modes:
  *   default (write)  PutObject -> HeadObject -> GetObject (SHA-256) ->
@@ -16,6 +16,8 @@ declare(strict_types=1);
  *   --read-only      ListObjectsV2 -> HeadObject -> GetObject on the worker
  *                    read-only key, plus (default) PUT/DELETE denial probes
  *                    on a random non-existent gate key expecting HTTP 403.
+ *                    Read-only GetObject is streamed into SHA-256 (not
+ *                    buffered in memory); raise --timeout for large objects.
  *   --dry-run /      Validate configuration and print a redacted plan without
  *   --check-config   any network request.
  *   --self-test      No network. Validate SigV4 against the public AWS
@@ -25,6 +27,7 @@ declare(strict_types=1);
  * Secrets are read only from environment variables S3_ACCESS_KEY and
  * S3_SECRET_KEY (never from CLI flags), and are never printed or logged.
  * TLS certificate verification is always enabled and cannot be disabled.
+ * Ambient proxy environment variables are disabled for signed requests.
  */
 
 const TOOL_NAME = 'validate_object_storage';
@@ -49,7 +52,9 @@ Usage: php deploy/scripts/validate_object_storage.php [options]
 
 Validates S3-compatible object storage for the HMCC FILM ResourceSpace 11
 originals gate. No AWS SDK required; uses PHP curl + AWS Signature Version 4.
-See deploy/STORAGE_GATE.md for the full production checklist.
+Requires PHP >= 8.1 CLI with curl, hash and SimpleXML extensions (tested on
+PHP 8.5 in the ResourceSpace container). See deploy/STORAGE_GATE.md for the
+full production checklist.
 
 Connection configuration (environment preferred; CLI overrides allowed):
   S3_ENDPOINT       e.g. https://s3.ap-southeast-1.wasabisys.com
@@ -75,15 +80,23 @@ Options:
                             skip cleanup); prints the retained key for cleanup
   --dry-run, --check-config Validate config only; no network calls
   --self-test               Offline SigV4/config/redaction self-test; no network
-  --timeout SECONDS         Per-request timeout (default 30, max 600)
+  --timeout SECONDS         Per-request total transfer timeout (default 30,
+                            max 600). Raise for large read-only GetObject:
+                            read-only GET is streamed into SHA-256 (not
+                            buffered in memory), but the timeout applies to
+                            the whole transfer.
   --json                    Machine-readable evidence JSON (no secrets/headers)
   --help, -h                Show this help
 
 Endpoints:
-  HTTPS is required. Plain HTTP is accepted only for loopback hosts
-  (localhost / 127.0.0.1 / ::1) for local mock tests; external HTTP is
-  rejected. TLS certificate verification is always enabled. Endpoint URLs
-  must not contain userinfo, query strings, fragments or paths (other than /).
+  HTTPS is required. Plain HTTP is accepted only for literal loopback hosts
+  (localhost / 127.0.0.1 / ::1) for local mock tests; external HTTP and
+  look-alike hostnames (e.g. 127.example.com) are rejected. TLS certificate
+  verification is always enabled. Endpoint URLs must not contain userinfo,
+  query strings, fragments or paths (other than /). Ambient proxy environment
+  variables are disabled for signed requests (no proxy is used).
+  Non-streamed responses are capped at 16 MiB; read-only GetObject streams to
+  SHA-256 without retaining the full body.
 
 Exit status:
   0 = pass / self-test pass / dry-run config valid / help
@@ -222,6 +235,25 @@ function env_str(array $env, string $name): ?string
     return $value === '' ? null : $value;
 }
 
+function truncate_utf8(string $text, int $maxChars = 500): string
+{
+    if (function_exists('mb_strlen') && function_exists('mb_substr')) {
+        if (mb_strlen($text, 'UTF-8') <= $maxChars) {
+            return $text;
+        }
+        return mb_substr($text, 0, $maxChars, 'UTF-8') . '…';
+    }
+    // Fallback without mbstring: cap bytes and avoid cutting a UTF-8 sequence.
+    if (strlen($text) <= $maxChars) {
+        return $text;
+    }
+    $cut = substr($text, 0, $maxChars);
+    while ($cut !== '' && preg_match('//u', $cut) !== 1) {
+        $cut = substr($cut, 0, -1);
+    }
+    return $cut . '…';
+}
+
 function redact(string $text, array $secrets): string
 {
     $clean = preg_replace('/AWS4-HMAC-SHA256[^\r\n]*/', 'AWS4-HMAC-SHA256 [REDACTED]', $text) ?? $text;
@@ -231,10 +263,7 @@ function redact(string $text, array $secrets): string
         }
         $clean = str_replace($secret, '[REDACTED]', $clean);
     }
-    if (strlen($clean) > 500) {
-        $clean = substr($clean, 0, 500) . '…';
-    }
-    return $clean;
+    return truncate_utf8($clean, 500);
 }
 
 function validate_endpoint(string $endpoint): array
@@ -261,8 +290,9 @@ function validate_endpoint(string $endpoint): array
         throw new GateException('endpoint must not include a path (only scheme://host[:port])', 2);
     }
     $host = strtolower($parsed['host']);
-    $isLoopback = in_array($host, ['localhost', '127.0.0.1', '::1', '[::1]'], true)
-        || str_starts_with($host, '127.');
+    // Only literal loopback hosts are allowed for plain HTTP; never a 127.*
+    // hostname prefix (which would permit DNS names like 127.example.com).
+    $isLoopback = in_array($host, ['localhost', '127.0.0.1', '::1', '[::1]'], true);
     if ($scheme === 'http' && !$isLoopback) {
         throw new GateException('plain HTTP endpoint is rejected for non-loopback hosts; TLS is required', 2);
     }
@@ -577,7 +607,9 @@ function sigv4_sign(
  *
  * @param array<string, mixed> $cfg
  * @param array<string, string> $query
- * @param array<string, string> $extraHeaders lowercase name => value (signed)
+ * @param array<string, mixed> $options stream_hash (bool): hash response
+ *        chunks with SHA-256 without retaining body; max_response_bytes (int,
+ *        default 16 MiB) caps non-streamed response buffering.
  * @return array<string, mixed>
  */
 function s3_http(
@@ -586,9 +618,15 @@ function s3_http(
     string $key,
     array $query = [],
     ?string $body = null,
-    array $extraHeaders = []
+    array $extraHeaders = [],
+    array $options = []
 ): array {
     $method = strtoupper($method);
+    $streamHash = !empty($options['stream_hash']);
+    $maxResponseBytes = (int)($options['max_response_bytes'] ?? (16 * 1024 * 1024));
+    if ($maxResponseBytes < 1) {
+        throw new GateException('internal error: max_response_bytes must be positive', 2);
+    }
     $payloadHash = $body === null ? EMPTY_SHA256 : hash('sha256', $body);
     $amzDate = gmdate('Ymd\THis\Z');
 
@@ -635,21 +673,58 @@ function s3_http(
 
     $responseHeaders = [];
     $status = 0;
+    $responseBody = '';
+    $responsePrefix = '';
+    $responseBytes = 0;
+    $responseTooLarge = false;
+    $streamContext = $streamHash ? hash_init('sha256') : null;
     $ch = curl_init();
     if ($ch === false) {
         throw new GateException('could not initialize PHP curl', 1);
     }
     $timeoutMs = (int)ceil($cfg['timeout']);
+    $writeFn = static function ($handle, string $chunk) use (
+        &$responseBody,
+        &$responsePrefix,
+        &$responseBytes,
+        &$responseTooLarge,
+        $streamHash,
+        $streamContext,
+        $maxResponseBytes
+    ): int {
+        $length = strlen($chunk);
+        if ($streamHash) {
+            hash_update($streamContext, $chunk);
+            $responseBytes += $length;
+            // Keep a small prefix only for error-body diagnostics (e.g. XML 404/403).
+            $remaining = 65536 - strlen($responsePrefix);
+            if ($remaining > 0) {
+                $responsePrefix .= substr($chunk, 0, $remaining);
+            }
+            return $length;
+        }
+        if ($responseBytes + $length > $maxResponseBytes) {
+            $responseTooLarge = true;
+            return 0; // abort transfer instead of buffering unbounded response
+        }
+        $responseBytes += $length;
+        $responseBody .= $chunk;
+        return $length;
+    };
     $options = [
         CURLOPT_URL => $url,
         CURLOPT_CUSTOMREQUEST => $method,
-        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_RETURNTRANSFER => false,
         CURLOPT_FOLLOWLOCATION => false,
+        // Never route signed requests through ambient HTTP(S)_PROXY env vars.
+        CURLOPT_PROXY => '',
+        CURLOPT_NOPROXY => '*',
         CURLOPT_SSL_VERIFYPEER => true,
         CURLOPT_SSL_VERIFYHOST => 2,
         CURLOPT_TIMEOUT => $timeoutMs,
         CURLOPT_CONNECTTIMEOUT => min(10, $timeoutMs),
         CURLOPT_HTTPHEADER => $curlHeaders,
+        CURLOPT_WRITEFUNCTION => $writeFn,
         CURLOPT_HEADERFUNCTION => static function ($handle, string $line) use (&$responseHeaders, &$status): int {
             $length = strlen($line);
             $trimmed = trim($line);
@@ -672,20 +747,32 @@ function s3_http(
     curl_setopt_array($ch, $options);
 
     $started = hrtime(true);
-    $responseBody = curl_exec($ch);
+    $execResult = curl_exec($ch);
     $latencyMs = (hrtime(true) - $started) / 1_000_000;
     $errno = curl_errno($ch);
     $error = $errno !== 0 ? curl_error($ch) : '';
+    if ($responseTooLarge) {
+        $error = 'response exceeded max_response_bytes limit (' . $maxResponseBytes . ' bytes)';
+    }
     unset($ch);
 
-    if ($responseBody === false) {
+    if ($execResult === false && $responseBytes === 0 && $responseBody === '' && !$streamHash) {
         $responseBody = '';
     }
+    $responseSha = $streamHash
+        ? hash_final($streamContext)
+        : hash('sha256', $responseBody);
+    $bodyForResult = $streamHash
+        ? ($status >= 400 ? $responsePrefix : '')
+        : $responseBody;
     $requestId = $responseHeaders['x-amz-request-id'] ?? null;
     return [
         'status' => $status,
         'headers' => $responseHeaders,
-        'body' => (string)$responseBody,
+        'body' => $bodyForResult,
+        'response_sha256' => $responseSha,
+        'response_bytes' => $responseBytes,
+        'streamed' => $streamHash,
         'latency_ms' => round($latencyMs, 2),
         'curl_errno' => $errno,
         'curl_error' => $error,
@@ -801,7 +888,7 @@ function record_op(
         'http_status' => $status,
         'latency_ms' => $resp['latency_ms'],
         'bytes_sent' => $resp['bytes_sent'],
-        'bytes_received' => strlen($resp['body']),
+        'bytes_received' => (int)($resp['response_bytes'] ?? strlen($resp['body'])),
         'request_id' => $resp['request_id'],
         'key' => $resp['key'] !== '' ? $resp['key'] : null,
     ];
@@ -902,16 +989,35 @@ function run_write_mode(array $cfg): array
     $failure = null;
     $cleanupAttempted = false;
     $cleanupOk = null;
+    $putAmbiguous = false;
+    if ($cfg['keep']) {
+        // Make the retained key visible even if an early operation fails.
+        $result['retained_key'] = $key;
+        $result['note'] = '--keep/--no-delete set: delete step skipped; probe object will be retained if PUT created it — remove manually after review';
+    }
 
     try {
         // 1. PutObject
         $put = s3_http($cfg, 'PUT', $key, [], $payload, ['content-type' => 'application/octet-stream']);
+        $putStatus = (int)$put['status'];
         $putEtag = $put['headers']['etag'] ?? null;
         $putOk = record_op($ops, 'PutObject', $put, 200, $cfg, [
             'content_type' => 'application/octet-stream',
             'etag' => $putEtag,
         ]);
         if (!$putOk) {
+            // A timed-out / transport-interrupted / 5xx / unexpected 2xx PUT may
+            // still have created the object; best-effort cleanup the random probe
+            // key in finally (unless --keep). Plain 4xx responses normally did not
+            // create it, so do not issue a pointless DELETE for those.
+            $putAmbiguous = $put['curl_errno'] !== 0
+                || $putStatus === 0
+                || $putStatus === 408
+                || $putStatus >= 500
+                || ($putStatus >= 200 && $putStatus < 300);
+            if ($putAmbiguous) {
+                $result['put_ambiguous'] = true;
+            }
             throw new GateException('PutObject failed: ' . describe_error($put, [$cfg['access_key'], $cfg['secret_key']]), 1);
         }
         $created = true;
@@ -1007,24 +1113,24 @@ function run_write_mode(array $cfg): array
             add_check($checks, 'post_delete_get_404', $getAfterOk, 'GetObject after delete must return HTTP 404');
             $deleteOk = $deleteOk && $headAfterOk && $getAfterOk;
             $postDeleteOk = true;
-        } else {
-            $result['retained_key'] = $key;
-            $result['note'] = '--keep/--no-delete set: delete step skipped; remove the retained probe object manually after review';
         }
     } catch (Throwable $e) {
         $failure = $e;
     } finally {
-        if ($created && !$cfg['keep'] && !($deleteOk && $postDeleteOk)) {
+        if (($created || $putAmbiguous) && !$cfg['keep'] && !($deleteOk && $postDeleteOk)) {
             $cleanupAttempted = true;
+            $result['cleanup_reason'] = $created ? 'failure_after_put' : 'ambiguous_put';
             try {
                 $cleanup = s3_http($cfg, 'DELETE', $key);
                 $cleanupOk = record_op($ops, 'CleanupDeleteObject', $cleanup, [200, 204], $cfg);
                 if (!$cleanupOk) {
                     $result['cleanup_error'] = describe_error($cleanup, [$cfg['access_key'], $cfg['secret_key']]);
+                    $result['retained_key'] = $key;
                 }
             } catch (Throwable $cleanupError) {
                 $cleanupOk = false;
                 $result['cleanup_error'] = redact($cleanupError->getMessage(), [$cfg['access_key'], $cfg['secret_key']]);
+                $result['retained_key'] = $key;
             }
             $result['cleanup_attempted'] = true;
             $result['cleanup_ok'] = $cleanupOk;
@@ -1094,11 +1200,13 @@ function run_read_only_mode(array $cfg): array
             'HeadObject must return a numeric Content-Length'
         );
 
-        // 3. GetObject full read
-        $get = s3_http($cfg, 'GET', $targetKey);
-        $getSha = hash('sha256', $get['body']);
+        // 3. GetObject full read (streamed into SHA-256; never buffers large originals)
+        $get = s3_http($cfg, 'GET', $targetKey, [], null, [], ['stream_hash' => true]);
+        $getSha = (string)($get['response_sha256'] ?? '');
+        $getLen = (int)($get['response_bytes'] ?? 0);
         $getOk = record_op($ops, 'GetObject', $get, 200, $cfg, [
             'sha256' => $getSha,
+            'streamed_hash' => 'sha256',
             'content_length' => $get['headers']['content-length'] ?? null,
         ]);
         if (!$getOk) {
@@ -1107,7 +1215,7 @@ function run_read_only_mode(array $cfg): array
         add_check(
             $checks,
             'get_length_matches_head',
-            $headLen !== null && strlen($get['body']) === (int)$headLen,
+            $headLen !== null && $getLen === (int)$headLen,
             'GetObject byte length must match HeadObject Content-Length'
         );
 
@@ -1286,8 +1394,8 @@ function sigv4_self_test_checks(array &$checks): void
         'virtual-host style excludes bucket from canonical URI'
     );
 
-    $phpVersionOk = version_compare(PHP_VERSION, '8.0.0', '>=');
-    add_check($checks, 'php_version', $phpVersionOk, 'PHP ' . PHP_VERSION . ' (expected 8.x)');
+    $phpVersionOk = version_compare(PHP_VERSION, '8.1.0', '>=');
+    add_check($checks, 'php_version', $phpVersionOk, 'PHP ' . PHP_VERSION . ' (requires >= 8.1 for readonly properties)');
     add_check($checks, 'curl_extension', function_exists('curl_init'), 'PHP curl extension is required');
     add_check($checks, 'hash_hmac', function_exists('hash_hmac'), 'PHP hash extension is required');
 }
@@ -1351,6 +1459,16 @@ function self_test_config_checks(array &$checks): void
             && !str_contains($redacted, 'Credential=abc'),
         'redaction must remove secrets and authorization material'
     );
+    $utf8Text = str_repeat('é', 600) . 'SELFTESTSECRETVALUE';
+    $utf8Redacted = redact($utf8Text, ['SELFTESTSECRETVALUE']);
+    add_check(
+        $checks,
+        'redaction_utf8_truncation',
+        !str_contains($utf8Redacted, 'SELFTESTSECRETVALUE')
+            && preg_match('//u', $utf8Redacted) === 1
+            && str_ends_with($utf8Redacted, '…'),
+        'redaction must truncate UTF-8 safely without leaking secrets or invalid bytes'
+    );
 
     add_check(
         $checks,
@@ -1372,6 +1490,16 @@ function self_test_config_checks(array &$checks): void
             return $cfg['endpoint_url'] === 'http://127.0.0.1:9000';
         })(),
         'loopback HTTP is allowed for local mock tests'
+    );
+    add_check(
+        $checks,
+        'loopback_lookalike_host_rejected',
+        expect_throws(static function () use ($baseEnv, $opts): void {
+            $env = $baseEnv;
+            $env['S3_ENDPOINT'] = 'http://127.example.com:9000';
+            resolve_config($opts, $env);
+        }),
+        'plain HTTP must be rejected for hostnames that merely start with 127.'
     );
     add_check(
         $checks,
@@ -1567,6 +1695,29 @@ function print_human_result(array $result): void
         . ' total_latency_ms=' . ($summary['total_latency_ms'] ?? 0) . ")\n";
 }
 
+function emit_json(array $payload): bool
+{
+    $flags = JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES;
+    if (defined('JSON_INVALID_UTF8_SUBSTITUTE')) {
+        $flags |= JSON_INVALID_UTF8_SUBSTITUTE;
+    }
+    $encoded = json_encode($payload, $flags);
+    if ($encoded === false) {
+        $fallback = [
+            'tool' => TOOL_NAME,
+            'version' => TOOL_VERSION,
+            'timestamp_utc' => gmdate('Y-m-d\TH:i:s\Z'),
+            'pass' => false,
+            'error' => 'JSON encoding failed: ' . json_last_error_msg(),
+        ];
+        $encodedFallback = json_encode($fallback, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
+        echo ($encodedFallback !== false ? $encodedFallback : '{"pass":false,"error":"JSON encoding failed"}') . "\n";
+        return false;
+    }
+    echo $encoded . "\n";
+    return true;
+}
+
 /**
  * @param list<string> $argv
  */
@@ -1592,11 +1743,12 @@ function main(array $argv): int
         if ($opts['self_test']) {
             $result = run_self_test($json);
             if ($json) {
-                echo json_encode($result, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+                $jsonOk = emit_json($result);
             } else {
                 print_human_result($result);
+                $jsonOk = true;
             }
-            return !empty($result['pass']) ? 0 : 1;
+            return (!empty($result['pass']) && $jsonOk) ? 0 : 1;
         }
         $cfg = resolve_config($opts, $env);
         if ($opts['dry_run']) {
@@ -1607,40 +1759,41 @@ function main(array $argv): int
             $result = run_write_mode($cfg);
         }
         if ($json) {
-            echo json_encode($result, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+            $jsonOk = emit_json($result);
         } else {
             print_human_result($result);
+            $jsonOk = true;
         }
-        return !empty($result['pass']) ? 0 : 1;
+        return (!empty($result['pass']) && $jsonOk) ? 0 : 1;
     } catch (GateException $e) {
         $message = redact($e->getMessage(), $secrets);
         if ($json) {
-            echo json_encode([
+            $jsonOk = emit_json([
                 'tool' => TOOL_NAME,
                 'version' => TOOL_VERSION,
                 'timestamp_utc' => gmdate('Y-m-d\TH:i:s\Z'),
                 'mode' => 'error',
                 'pass' => false,
                 'error' => $message,
-            ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
-        } else {
-            fwrite(STDERR, 'ERROR: ' . $message . "\n");
+            ]);
+            return $jsonOk ? $e->exitCode : 1;
         }
+        fwrite(STDERR, 'ERROR: ' . $message . "\n");
         return $e->exitCode;
     } catch (Throwable $e) {
         $message = redact($e->getMessage(), $secrets);
         if ($json) {
-            echo json_encode([
+            emit_json([
                 'tool' => TOOL_NAME,
                 'version' => TOOL_VERSION,
                 'timestamp_utc' => gmdate('Y-m-d\TH:i:s\Z'),
                 'mode' => 'error',
                 'pass' => false,
                 'error' => 'internal error: ' . $message,
-            ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
-        } else {
-            fwrite(STDERR, 'ERROR: internal error: ' . $message . "\n");
+            ]);
+            return 1;
         }
+        fwrite(STDERR, 'ERROR: internal error: ' . $message . "\n");
         return 1;
     }
 }

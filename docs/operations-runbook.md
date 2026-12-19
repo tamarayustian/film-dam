@@ -10,11 +10,11 @@ and troubleshooting.
 
 | Component | Production choice | Responsibility |
 | --- | --- | --- |
-| Main droplet | DigitalOcean Droplet, Singapore, 8 vCPU / 32 GB | ResourceSpace 11.x (Apache/PHP), MariaDB, `clip`, `faces`, `hmcc-worker`, reverse proxy |
-| Preview/cache disk | DigitalOcean Block Storage, 1.5 TB attached to main droplet | ResourceSpace previews/renditions, temporary files (regenerable, **not** offsite-backed up) |
+| Main droplet | DigitalOcean Droplet, Singapore, 8 vCPU / 32 GB | ResourceSpace 11.x (Apache/PHP), MariaDB, `clip`, `faces`, reverse proxy; holds previews on the single-attach block volume. `hmcc-worker` placement/preview access is a required PENDING Step E gate decision (see `deploy/STORAGE_GATE.md`) |
+| Preview/cache disk | DigitalOcean Block Storage, 1.5 TB attached to main droplet (single-attach) | ResourceSpace previews/renditions, temporary files (regenerable, **not** offsite-backed up); cannot be mounted by the separate worker droplet |
 | Originals | Wasabi Hot Cloud Storage, Singapore, ~12 TB, private bucket, S3-compatible | All library original captures; accessed read-only by worker via separate read-only key |
 | Offsite backup | Backblaze B2, ~12 TB | Nightly encrypted MariaDB dumps + append-only checksum copy of originals |
-| Local action AI | Separate DigitalOcean CPU worker, 4 vCPU / 32 GB, local Ollama only | Action-tag suggestions (pending human approval) |
+| Local action AI | Separate DigitalOcean CPU worker, 4 vCPU / 32 GB, local Ollama only | Action-tag suggestions (pending human approval) and possibly worker action processing; **cannot mount the app droplet's single-attach block preview volume** — worker placement/preview-access path is a required PENDING Step E gate decision (see `deploy/STORAGE_GATE.md`) |
 | Edge / DNS / WAF | Cloudflare Free | DNS, proxy/WAF/CDN, TLS via origin/Let's Encrypt; direct or chunked upload path for large RAW/video because proxy request limit is ~100 MB |
 
 Privacy and AI boundary: **no external AI provider, no previews/frames sent
@@ -34,13 +34,19 @@ writes ResourceSpace fields, nodes, collections, or files.
    driver. Validate the chosen S3-backed originals path on production-like
    staging with a private Wasabi Singapore bucket, previews on the local
    block volume, read-only worker credentials, upload/download/read-back and
-   disposable delete tests before migrating the 11 TB library. Use the full
-   checklist, commands, evidence template and fallback decision tree in
-   [`deploy/STORAGE_GATE.md`](../deploy/STORAGE_GATE.md) and the validator
-   `deploy/scripts/validate_object_storage.php`; record evidence there and in
-   the Task 15 report. If the gate fails, STOP and record an approved fallback
-   decision (dedicated-server benchmark or revised storage) — never silently
-   switch architecture.
+   disposable delete tests before migrating the 11 TB library. This includes the
+   **worker placement/preview-access decision** (main app droplet previews are
+   on a single-attach block volume the separate 4 vCPU / 32 GB Ollama worker
+   droplet cannot mount; current `hmcc-worker` assumes local preview filestore
+   and has no remote preview fetch). Staging must mirror the two-droplet
+   topology; resolve/approve/implement/validate the Step E path before
+   sign-off. Use the full checklist, commands, evidence template and fallback
+   decision tree in [`deploy/STORAGE_GATE.md`](../deploy/STORAGE_GATE.md) and
+   the validator `deploy/scripts/validate_object_storage.php`; record evidence
+   in the committed `deploy/STORAGE_GATE.md` evidence template (§15) with
+   attached artifacts (not only ignored local reports). If the gate fails,
+   STOP and record an approved fallback decision (dedicated-server benchmark
+   or revised storage) — never silently switch architecture.
 2. **Face model licensing gate:** InsightFace `buffalo_l` used by the existing
    `faces` plugin is non-commercial unless covered by a Montala
    support/hosting contract or a commercial InsightFace license. Face
@@ -54,6 +60,17 @@ writes ResourceSpace fields, nodes, collections, or files.
    permissions and excluded from public shares unless explicitly chosen.
 5. **Pilot calibration:** validate thresholds and local Ollama model choice
    on the 334-file baseline and one real event before broad rollout.
+6. **Worker placement/preview-access gate (PENDING — staging validation
+   required, not executed locally):** the locked separate 4 vCPU / 32 GB
+   Ollama worker droplet cannot mount the main droplet's single-attach block
+   preview volume, while current `hmcc-worker` reads previews from local
+   `HMCC_FILESTORE_PATH` and has no remote preview fetch. Staging must
+   mirror the two-droplet topology and resolve/approve/implement/validate a
+   path in `deploy/STORAGE_GATE.md` Step E (W1 co-located worker on main
+   app droplet with remote Ollama; W2 split roles; W3 authenticated private
+   HTTP preview fetch; or W4 approved object preview cache) before sign-off.
+   W2/W3/W4 code adaptations outside Task 15 remain gate blockers/PENDING;
+   never silently change the locked architecture.
 
 ## 3. Initial deployment
 
@@ -110,6 +127,21 @@ writes ResourceSpace fields, nodes, collections, or files.
 
 ### 3.3 Worker deployment
 
+**Worker placement / preview-access gate — PENDING — staging validation required:**
+Current `hmcc-worker` reads previews from local `HMCC_FILESTORE_PATH` and has no
+remote preview fetch. The locked main app droplet holds previews on its
+single-attach DO block volume; the separate 4 vCPU / 32 GB Ollama worker
+droplet cannot mount it. Before production, choose/approve/implement/validate
+the path per `deploy/STORAGE_GATE.md` Step E (W1 co-located worker on main app
+droplet with remote private Ollama; W2 split roles; W3 authenticated private
+HTTP preview fetch; or W4 approved object preview cache). W2/W3/W4 require
+worker/plugin code adaptation outside Task 15 and remain gate blockers/PENDING
+until implemented/reviewed/validated. Staging must include the separate worker
+droplet with no app block-volume mount; a co-located staging shortcut does not
+pass Step E. The compose commands below only give the worker local filestore
+access on a host that actually has that mount (e.g. an approved W1 co-located
+worker on the app droplet).
+
 ```bash
 cd /srv/hmcc
 cp deploy/.env.example deploy/.env
@@ -125,13 +157,15 @@ docker compose -f deploy/docker-compose.worker.yml up -d hmcc-worker
 - no published ports; worker joins the existing private ResourceSpace network
   (`HMCC_RS_NETWORK`) and the private Ollama network
   (`HMCC_OLLAMA_NETWORK`);
-- filestore bind-mounted read-only; worker container root filesystem is
-  read-only with `/tmp` tmpfs;
+- filestore bind-mounted read-only where local preview access exists (see
+  placement gate above); worker container root filesystem is read-only with
+  `/tmp` tmpfs;
 - CPU/memory limits, `cap_drop: ALL`, `no-new-privileges`, JSON log rotation;
 - S3 originals credentials must be Wasabi **read-only** (get/list only);
 - optional single-host `ollama` service is enabled only with `--profile
   local-ollama` and also publishes no ports. Locked production keeps Ollama
-  on the separate internal CPU worker droplet.
+  on the separate internal CPU worker droplet; point `HMCC_OLLAMA_URL` and
+  `HMCC_OLLAMA_ALLOWED_HOSTS` at that private endpoint.
 
 Worker log check: `docker compose -f deploy/docker-compose.worker.yml logs -f hmcc-worker`.
 On startup it logs `hmcc worker <id> started (types=[...])`; idle polling
@@ -353,8 +387,9 @@ Step G; status there is PENDING until staging execution.
   `deploy/.env.example` has placeholders only. No external AI API keys exist.
 - **Wasabi read-only worker key:** create new limited key, update
   `HMCC_S3_ACCESS_KEY`/`HMCC_S3_SECRET_KEY` in `deploy/.env`, recreate
-  `hmcc-worker`, verify a job can read an original, revoke old key. Never give
-  the worker write/delete permissions.
+  `hmcc-worker`, verify a job can read an original and preview via the
+  approved Step E preview-access path, revoke old key. Never give the worker
+  write/delete permissions.
 - **DB password:** create/alter MariaDB user password, update ResourceSpace
   config and `deploy/.env`, restart app/worker in a maintenance window,
   verify login and a test job.
@@ -487,7 +522,7 @@ Step G; status there is PENDING until staging execution.
 | Symptom | Checks / action |
 | --- | --- |
 | `docker compose config` fails | Ensure `.env` syntax is valid; compose file uses defaults so sample env works. Validate profile/service names. |
-| Worker container exits immediately | `logs` for DB auth/connection, filestore path, invalid env; verify `HMCC_DB_*`, network `rs-internal`, and read-only key/bucket. |
+| Worker container exits immediately | `logs` for DB auth/connection, filestore path, invalid env; verify `HMCC_DB_*`, network `rs-internal`, and read-only key/bucket. If SQLite/FileNotFound on filestore, confirm worker placement/preview-access decision (`deploy/STORAGE_GATE.md` Step E) — a separate worker droplet does not have the main app's single-attach block preview volume. |
 | Jobs stuck queued | Confirm worker running and `HMCC_OLLAMA_URL`/sidecars reachable for their types; check `hmcc_job.available_at` backoff; check `#jobs` counts. |
 | Required analysis failed | Item shows `analysis_error`/flags; worker retry from `#jobs` if failed; reviewer replaces/rejects or lead corrects per spec; kept items must be `analysis_state=ready` to finalize. |
 | Cannot finalize | Read API error: unresolved items, unreviewed batches, `analysis_not_ready`, `missing_captured_at`, missing resource/collection/field, or collection collision. Resolve precondition; never bypass. |
