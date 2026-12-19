@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import FakeConnection, LocalLayout, make_jpeg, make_mp4
+from conftest import FakeConnection, FakeCursor, LocalLayout, make_jpeg, make_mp4
 
 
 def make_config(layout: LocalLayout, **overrides):
@@ -672,3 +672,95 @@ def test_analyze_item_failed_item_still_runs_batch_promotion_check(
     assert update["analysis_state"] == "failed"
     assert len(conn.batch_updates) == 1
     assert conn.batch_updates[0][1] == (20,)
+
+
+# ---------------------------------------------------------------------------
+# Unbuffered cursor regression: every SELECT result must be consumed before
+# the next execute on the same cursor (mysql-connector default cursor).
+# ---------------------------------------------------------------------------
+class _UnreadCheckingCursor:
+    def __init__(self, db):
+        self.db = db
+        self.inner = FakeCursor(db)
+        self.unread = False
+
+    def execute(self, sql, params=None):
+        if self.unread:
+            raise RuntimeError("Unread result found")
+        self.inner.execute(sql, params)
+        norm = " ".join(sql.split()).lower()
+        if norm.startswith("select"):
+            self.unread = True
+            self.db.open_select = norm
+        return None
+
+    def fetchone(self):
+        if self.unread:
+            self.db.consumed_selects.append(self.db.open_select)
+        self.unread = False
+        return self.inner.fetchone()
+
+    def fetchall(self):
+        if self.unread:
+            self.db.consumed_selects.append(self.db.open_select)
+        self.unread = False
+        return self.inner.fetchall()
+
+    def close(self):
+        self.unread = False
+        return self.inner.close()
+
+
+class _UnreadCheckingConnection(FakeConnection):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.open_select = None
+        self.consumed_selects: list[str] = []
+
+    def cursor(self, dictionary: bool = False):
+        return _UnreadCheckingCursor(self)
+
+
+def test_analyze_item_consumes_batch_lock_select_before_next_execute(
+    local_layout, temp_media
+):
+    from hmcc_worker.context import WorkerContext
+    from hmcc_worker.jobs import analyze_item
+
+    src = make_jpeg(temp_media / "photo.jpg", exif_datetime="2026:04:05 16:20:25")
+    ref = 62
+    local_layout.original_path(ref, "jpg").write_bytes(src.read_bytes())
+    local_layout.preview_path(ref, "scr", "jpg").write_bytes(src.read_bytes())
+
+    row = item_row(resource_id=ref, event_id=90, batch_id=21)
+    conn = _UnreadCheckingConnection(item=row)
+    ctx = WorkerContext(
+        config=make_config(local_layout),
+        storage=make_storage(local_layout, "jpg"),
+        conn=conn,
+        worker_id="test-worker",
+    )
+    job = {
+        "id": 1,
+        "type": "analyze_item",
+        "payload_json": json.dumps(
+            {
+                "item_id": row["id"],
+                "resource_id": ref,
+                "event_id": 90,
+                "batch_id": 21,
+            }
+        ),
+    }
+    result = analyze_item.process(job, ctx)
+    assert result["analysis_state"] == "ready"
+    assert conn.rollbacks == 0
+    lock_select = (
+        "select id from hmcc_batch where id = %s for update"
+    )
+    assert lock_select in conn.consumed_selects
+    assert "update hmcc_item set captured_at" in " ".join(
+        sql.lower()
+        for sql, _params in conn.queries
+        if not str(sql).lower().lstrip().startswith("select")
+    )

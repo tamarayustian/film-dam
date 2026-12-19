@@ -845,7 +845,12 @@ def process(job: dict[str, Any], ctx: Any) -> dict[str, Any]:
         # Acquire the batch row lock before updating hmcc_item so worker lock
         # order matches PHP event -> batch -> item transactions (avoiding a
         # batch<->item deadlock with Uploader::closeBatch / ReviewService).
+        # Consume the SELECT result (mysql-connector unbuffered cursors raise
+        # "Unread result found" on the next execute otherwise).
         cursor.execute(LOCK_BATCH_FOR_UPDATE_SQL, (batch_id,))
+        locked_batch = cursor.fetchall()
+        if not locked_batch:
+            raise RuntimeError(f"hmcc_batch {batch_id} not found while locking")
         cursor.execute(
             UPDATE_ITEM_SQL,
             (
