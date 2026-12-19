@@ -1,0 +1,4 @@
+hmcc_job,0,PRIMARY,1,id,A,0,,,,BTREE,
+hmcc_job,0,uq_dedupe_key,1,dedupe_key,A,0,,,YES,BTREE,
+hmcc_job,1,idx_status,1,status,A,0,,,YES,BTREE,
+hmcc_job,1,idx_available_at,1,available_at,A,0,,,YES,BTREE,

@@ -1,0 +1,9 @@
+# Dependencies and local tooling
+node_modules/
+
+# Vite build output is committed under plugin/hmcc_workspace/gfx/frontend/;
+# a stray local dist/ should never be tracked.
+dist/
+
+# Vite cache
+.vite/

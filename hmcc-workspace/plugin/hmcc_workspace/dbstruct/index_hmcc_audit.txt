@@ -1,0 +1,5 @@
+hmcc_audit,0,PRIMARY,1,id,A,0,,,,BTREE,
+hmcc_audit,1,idx_object,1,object_type,A,0,,,YES,BTREE,
+hmcc_audit,1,idx_object,2,object_id,A,0,,,YES,BTREE,
+hmcc_audit,1,idx_event_id,1,event_id,A,0,,,YES,BTREE,
+hmcc_audit,1,idx_actor,1,actor_user_id,A,0,,,YES,BTREE,

@@ -1,0 +1,8 @@
+hmcc_action_suggestion,0,PRIMARY,1,id,A,0,,,,BTREE,
+hmcc_action_suggestion,0,uq_suggestion,1,resource_id,A,0,,,YES,BTREE,
+hmcc_action_suggestion,0,uq_suggestion,2,label,A,0,,,YES,BTREE,
+hmcc_action_suggestion,0,uq_suggestion,3,provider,A,0,,,YES,BTREE,
+hmcc_action_suggestion,0,uq_suggestion,4,model,A,0,,,YES,BTREE,
+hmcc_action_suggestion,0,uq_suggestion,5,prompt_version,A,0,,,YES,BTREE,
+hmcc_action_suggestion,1,idx_resource_id,1,resource_id,A,0,,,YES,BTREE,
+hmcc_action_suggestion,1,idx_status,1,status,A,0,,,YES,BTREE,

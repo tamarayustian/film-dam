@@ -1,0 +1,4 @@
+hmcc_face_cluster_member,0,PRIMARY,1,cluster_id,A,0,,,,BTREE,
+hmcc_face_cluster_member,0,PRIMARY,2,observation_id,A,0,,,,BTREE,
+hmcc_face_cluster_member,0,uq_observation,1,observation_id,A,0,,,YES,BTREE,
+hmcc_face_cluster_member,1,idx_resource_id,1,resource_id,A,0,,,YES,BTREE,

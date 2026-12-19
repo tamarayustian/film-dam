@@ -1,0 +1,13 @@
+id,int unsigned,NO,PRI,,auto_increment
+event_id,int unsigned,NO,,,
+card_label,varchar(80),NO,,,
+reviewer_user_id,int(11),YES,,,
+clock_offset_seconds,int(11),NO,,0,
+status,enum('uploading'§'analyzing'§'ready'§'in_review'§'reviewed'§'void'),NO,,'uploading',
+upload_closed_at,datetime,YES,,,
+analyzed_at,datetime,YES,,,
+reviewed_by,int(11),YES,,,
+reviewed_at,datetime,YES,,,
+created_by,int(11),YES,,,
+created_at,datetime,YES,,,
+updated_at,datetime,YES,,,

@@ -1,0 +1,8 @@
+name: hmcc_workspace
+title: HMCC Workspace
+author: HMCC FILM
+version: 1.0.0
+desc: HMCC FILM modern workspace, review, people and action tagging
+category: Workflow
+default_priority: 500
+disable_group_select: 0

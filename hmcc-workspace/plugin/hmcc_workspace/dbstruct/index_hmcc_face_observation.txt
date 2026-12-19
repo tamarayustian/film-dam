@@ -1,0 +1,4 @@
+hmcc_face_observation,0,PRIMARY,1,id,A,0,,,,BTREE,
+hmcc_face_observation,0,uq_source_ref,1,source,A,0,,,YES,BTREE,
+hmcc_face_observation,0,uq_source_ref,2,source_ref,A,0,,,YES,BTREE,
+hmcc_face_observation,1,idx_resource_id,1,resource_id,A,0,,,YES,BTREE,

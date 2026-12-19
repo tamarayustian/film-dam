@@ -1,0 +1,4 @@
+hmcc_face_cluster,0,PRIMARY,1,id,A,0,,,,BTREE,
+hmcc_face_cluster,1,idx_run_id,1,run_id,A,0,,,YES,BTREE,
+hmcc_face_cluster,1,idx_status,1,status,A,0,,,YES,BTREE,
+hmcc_face_cluster,1,idx_person_id,1,person_id,A,0,,,YES,BTREE,

@@ -1,0 +1,4 @@
+id,int unsigned,NO,PRI,,auto_increment
+event_id,int unsigned,NO,,,
+run_id,int unsigned,NO,,,
+created_at,datetime,YES,,,
