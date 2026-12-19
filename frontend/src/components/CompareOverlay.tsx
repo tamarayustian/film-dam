@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import Dialog from './Dialog';
 import { flagLabel, isItemDeferred, itemDisplayTitle, reviewStateLabel } from './ReviewGrid';
 import type { ReviewItem } from '../lib/types';
 
@@ -26,17 +26,6 @@ export interface CompareOverlayProps {
 }
 
 export default function CompareOverlay({ primary, mode = 'compare', onClose }: CompareOverlayProps) {
-  useEffect(() => {
-    function handleKeyDown(event: KeyboardEvent) {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        onClose();
-      }
-    }
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [onClose]);
-
   const entries: OverlayEntry[] = [
     {
       key: `item-${primary.resource_id}`,
@@ -82,15 +71,14 @@ export default function CompareOverlay({ primary, mode = 'compare', onClose }: C
   const overlayTestId = mode === 'compare' ? 'compare-overlay' : 'preview-overlay';
 
   return (
-    <div className="hmcc-overlay-backdrop" role="presentation">
-      <div
-        className="hmcc-overlay"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={headingId}
-        data-testid={overlayTestId}
-      >
-        <div className="hmcc-overlay-header">
+    <Dialog
+      labelledBy={headingId}
+      className="hmcc-overlay"
+      backdropClassName="hmcc-overlay-backdrop"
+      testId={overlayTestId}
+      onClose={onClose}
+    >
+      <div className="hmcc-overlay-header">
           <div>
             <h2 id={headingId}>{titleText}</h2>
             {mode === 'compare' ? (
@@ -194,7 +182,6 @@ export default function CompareOverlay({ primary, mode = 'compare', onClose }: C
             </article>
           ))}
         </div>
-      </div>
-    </div>
+    </Dialog>
   );
 }

@@ -1324,4 +1324,164 @@ describe('ReviewPage', () => {
     const dialog = await screen.findByRole('dialog', { name: /upload card/i });
     expect(within(dialog).getByLabelText(/event/i)).toHaveValue('7');
   });
+
+  it('disables review shortcuts while compare overlay is open and restores them after Escape', async () => {
+    const harness = createHarness();
+    renderReview(harness, { batchId: 55 });
+    await screen.findByText('Opening worship.jpg');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Compare' }));
+    const dialog = await screen.findByRole('dialog', { name: /compare/i });
+    fireEvent.keyDown(window, { key: 'k' });
+    fireEvent.keyDown(window, { key: 'r' });
+    fireEvent.keyDown(window, { key: 'd' });
+    fireEvent.keyDown(window, { key: 'u' });
+    expect(mockedApiCall).not.toHaveBeenCalledWith('review.items.decide', expect.anything());
+    expect(mockedApiCall).not.toHaveBeenCalledWith('review.items.defer', expect.anything());
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: /compare/i })).not.toBeInTheDocument();
+    });
+    expect(dialog).not.toBeInTheDocument();
+    fireEvent.keyDown(window, { key: 'k' });
+    await waitFor(() => {
+      expect(mockedApiCall).toHaveBeenCalledWith(
+        'review.items.decide',
+        expect.objectContaining({ resource_id: 101, decision: 'keep' }),
+      );
+    });
+  });
+
+  it('ignores a polling refresh that resolves after an optimistic decision', async () => {
+    const harness = createHarness();
+    let itemListCalls = 0;
+    let resolveRefresh: ((value: ReviewListResponse) => void) | null = null;
+    mockedApiCall.mockImplementation(async (action, input) => {
+      if (action === 'review.items.list') {
+        itemListCalls += 1;
+        if (itemListCalls === 2) {
+          return new Promise<ReviewListResponse>((resolve) => {
+            resolveRefresh = resolve;
+          });
+        }
+      }
+      return harness.handler(action, input);
+    });
+    let intervalHandler: (() => void) | null = null;
+    const setIntervalSpy = vi.spyOn(window, 'setInterval').mockImplementation(((handler: TimerHandler) => {
+      if (typeof handler === 'function') {
+        intervalHandler = handler as () => void;
+      }
+      return 4243;
+    }) as unknown as typeof window.setInterval);
+    const clearIntervalSpy = vi.spyOn(window, 'clearInterval').mockImplementation(() => undefined);
+
+    try {
+      render(<ReviewPage bootstrap={bootstrap} eventId={7} batchId={55} />);
+      await screen.findByText('Opening worship.jpg');
+      expect(intervalHandler).not.toBeNull();
+      const staleRefresh = harness.makeListResponse({ batch_id: 55, filters: {} });
+
+      await act(async () => {
+        intervalHandler?.();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await waitFor(() => expect(itemListCalls).toBeGreaterThanOrEqual(2));
+      await waitFor(() => expect(screen.getByTestId('review-refreshing')).toBeInTheDocument());
+
+      fireEvent.click(screen.getByRole('button', { name: 'Keep' }));
+      await waitFor(() => {
+        expect(mockedApiCall).toHaveBeenCalledWith(
+          'review.items.decide',
+          expect.objectContaining({ resource_id: 101, decision: 'keep' }),
+        );
+      });
+      await waitFor(() => {
+        expect(within(screen.getByTestId('review-item-101')).getByText('Keep')).toBeInTheDocument();
+        expect(screen.getByTestId('review-progress')).toHaveTextContent('Kept 2');
+      });
+
+      await act(async () => {
+        resolveRefresh?.(staleRefresh);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await waitFor(() => {
+        expect(screen.queryByTestId('review-refreshing')).not.toBeInTheDocument();
+      });
+      expect(within(screen.getByTestId('review-item-101')).getByText('Keep')).toBeInTheDocument();
+      const progress = screen.getByTestId('review-progress');
+      expect(progress).toHaveTextContent('Kept 2');
+      expect(progress).toHaveTextContent('Unreviewed 2');
+    } finally {
+      setIntervalSpy.mockRestore();
+      clearIntervalSpy.mockRestore();
+    }
+  });
+
+  it('reloads the current scope after a save succeeds for a previous scope', async () => {
+    const harness = createHarness();
+    let resolveDecision: (() => void) | null = null;
+    const listPayloads: Record<string, unknown>[] = [];
+    mockedApiCall.mockImplementation(async (action, input) => {
+      const inputRecord = (input ?? {}) as Record<string, unknown>;
+      if (action === 'review.items.decide') {
+        return new Promise<ReviewItem>((resolve, reject) => {
+          resolveDecision = () => {
+            Promise.resolve(harness.handler(action, inputRecord)).then(
+              (value) => resolve(value as ReviewItem),
+              reject,
+            );
+          };
+        });
+      }
+      if (action === 'review.items.list') {
+        listPayloads.push(inputRecord);
+      }
+      return harness.handler(action, inputRecord);
+    });
+
+    render(<ReviewPage bootstrap={bootstrap} eventId={7} batchId={55} />);
+    await screen.findByText('Opening worship.jpg');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Keep' }));
+    await waitFor(() => expect(resolveDecision).not.toBeNull());
+
+    fireEvent.click(screen.getByRole('button', { name: 'Unreviewed' }));
+    await waitFor(() => {
+      expect(
+        listPayloads.some(
+          (payload) =>
+            (payload.filters as { review_state?: string } | undefined)?.review_state === 'pending',
+        ),
+      ).toBe(true);
+    });
+    await waitFor(() => {
+      expect(screen.queryByText(/loading review/i)).not.toBeInTheDocument();
+      expect(screen.getByTestId('review-item-101')).toBeInTheDocument();
+    });
+    const pendingCallsBeforeResolve = listPayloads.filter(
+      (payload) =>
+        (payload.filters as { review_state?: string } | undefined)?.review_state === 'pending',
+    ).length;
+
+    await act(async () => {
+      resolveDecision?.();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('review-item-101')).not.toBeInTheDocument();
+      const pendingCalls = listPayloads.filter(
+        (payload) =>
+          (payload.filters as { review_state?: string } | undefined)?.review_state === 'pending',
+      ).length;
+      expect(pendingCalls).toBeGreaterThan(pendingCallsBeforeResolve);
+    });
+    expect(screen.getByTestId('review-item-102')).toBeInTheDocument();
+    expect(screen.getByTestId('review-progress')).toHaveTextContent('Unreviewed 2');
+  });
 });

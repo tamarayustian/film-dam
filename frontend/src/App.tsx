@@ -21,7 +21,10 @@ export interface AppRoute {
 }
 
 export function buildNavItems(capabilities: BootstrapCapabilities): NavItem[] {
-  const items: NavItem[] = [{ id: 'library', label: 'Library' }];
+  const items: NavItem[] = [];
+  if (capabilities.library) {
+    items.push({ id: 'library', label: 'Library' });
+  }
   if (capabilities.review) {
     items.push({ id: 'review', label: 'Review' });
   }

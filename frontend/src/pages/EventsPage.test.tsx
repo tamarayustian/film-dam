@@ -21,6 +21,12 @@ const bootstrap: BootstrapData = {
   field_ids: { person_field: 29, action_field: 5, view_title_field: 8, filename_field: 51 },
 };
 
+const leadBootstrap: BootstrapData = {
+  ...bootstrap,
+  user: { ref: 2, username: 'lead', fullname: 'Lead user' },
+  capabilities: { ...bootstrap.capabilities, manage_events: true },
+};
+
 function makeEvent(overrides: Partial<ReviewEvent> = {}): ReviewEvent {
   return {
     id: 1,
@@ -105,7 +111,7 @@ describe('EventsPage', () => {
       throw new Error(`unexpected action ${action}`);
     });
 
-    render(<EventsPage bootstrap={bootstrap} />);
+    render(<EventsPage bootstrap={leadBootstrap} />);
     await screen.findByText(/no events yet/i);
 
     fireEvent.click(screen.getByRole('button', { name: /new event/i }));
@@ -177,5 +183,66 @@ describe('EventsPage', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent(/server unavailable/i);
     fireEvent.click(screen.getByRole('button', { name: /try again/i }));
     expect(await screen.findByText('Recovered Event')).toBeInTheDocument();
+  });
+
+  it('hides New Event for non-managers and only offers Upload card for writable events', async () => {
+    const events: ReviewEvent[] = [
+      makeEvent({ id: 1, display_name: 'Open Collecting', status: 'collecting' }),
+      makeEvent({ id: 2, display_name: 'Open Reviewing', status: 'reviewing' }),
+      makeEvent({
+        id: 3,
+        display_name: 'Cards Closed',
+        status: 'reviewing',
+        cards_closed_at: '2026-12-17 12:00:00',
+      }),
+      makeEvent({ id: 4, display_name: 'Finalized Event', status: 'finalized' }),
+      makeEvent({ id: 5, display_name: 'Cancelled Event', status: 'cancelled' }),
+      makeEvent({ id: 6, display_name: 'Reopened Event', status: 'reopened' }),
+    ];
+    mockedApiCall.mockImplementation(async (action) => {
+      if (action === 'review.events.list') {
+        return events;
+      }
+      throw new Error(`unexpected action ${action}`);
+    });
+
+    render(<EventsPage bootstrap={bootstrap} />);
+
+    expect(await screen.findByText('Open Collecting')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /new event/i })).not.toBeInTheDocument();
+
+    const cardFor = (name: string) => screen.getByText(name).closest('li') as HTMLElement;
+    expect(within(cardFor('Open Collecting')).getByRole('button', { name: /upload card/i })).toBeInTheDocument();
+    expect(within(cardFor('Open Reviewing')).getByRole('button', { name: /upload card/i })).toBeInTheDocument();
+    expect(within(cardFor('Cards Closed')).queryByRole('button', { name: /upload card/i })).not.toBeInTheDocument();
+    expect(within(cardFor('Finalized Event')).queryByRole('button', { name: /upload card/i })).not.toBeInTheDocument();
+    expect(within(cardFor('Cancelled Event')).queryByRole('button', { name: /upload card/i })).not.toBeInTheDocument();
+    expect(within(cardFor('Reopened Event')).queryByRole('button', { name: /upload card/i })).not.toBeInTheDocument();
+
+    fireEvent.click(within(cardFor('Open Collecting')).getByRole('button', { name: /upload card/i }));
+    const dialog = await screen.findByRole('dialog', { name: /upload card/i });
+    const select = within(dialog).getByLabelText(/^event$/i) as HTMLSelectElement;
+    const optionLabels = Array.from(select.options).map((option) => option.textContent ?? '');
+    expect(optionLabels).toHaveLength(2);
+    expect(optionLabels.join(' ')).toMatch(/Open Collecting/);
+    expect(optionLabels.join(' ')).toMatch(/Open Reviewing/);
+    expect(optionLabels.join(' ')).not.toMatch(/Cards Closed|Finalized|Cancelled|Reopened/);
+  });
+
+  it('shows New Event for managers and Upload card even without hmcc_review', async () => {
+    mockedApiCall.mockImplementation(async (action) => {
+      if (action === 'review.events.list') {
+        return [makeEvent()];
+      }
+      throw new Error(`unexpected action ${action}`);
+    });
+    const leadOnly: BootstrapData = {
+      ...leadBootstrap,
+      capabilities: { library: true, review: false, people: false, actions: false, manage_events: true },
+    };
+    render(<EventsPage bootstrap={leadOnly} />);
+
+    expect(await screen.findByRole('button', { name: /new event/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /upload card/i })).toBeInTheDocument();
   });
 });

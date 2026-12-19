@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { apiCall } from '../lib/api';
-import type { AssetDetail, UpdateMetaPatch } from '../lib/types';
+import type { AssetDetail, FaceObservationSummary, UpdateMetaPatch } from '../lib/types';
 
 export const ACTION_LABELS = [
   'smiling',
@@ -41,6 +41,58 @@ function sameList(a: string[], b: string[]): boolean {
   const sortedA = [...a].sort();
   const sortedB = [...b].sort();
   return sortedA.every((value, index) => value === sortedB[index]);
+}
+
+function faceEvidenceLabel(face: FaceObservationSummary): string {
+  if (
+    face.source === 'video_frame' &&
+    typeof face.frame_time_seconds === 'number' &&
+    Number.isFinite(face.frame_time_seconds)
+  ) {
+    return `Video frame at ${face.frame_time_seconds.toFixed(2)}s`;
+  }
+  if (face.source === 'video_frame') {
+    return 'Video frame';
+  }
+  if (face.source === 'resource_face' || face.source === 'photo' || face.source === 'image') {
+    return 'Photo';
+  }
+  return face.source ? face.source.replace(/_/g, ' ') : 'Face observation';
+}
+
+/**
+ * Confirmed faces show the confirmed person_name supplied by the backend.
+ * Candidate/pending clusters never derive or display a person name.
+ */
+function faceIdentityLabel(face: FaceObservationSummary): string {
+  if (face.cluster_status === 'confirmed' && face.person_name && face.person_name.trim() !== '') {
+    return face.person_name.trim();
+  }
+  if (
+    face.pending_suggestion ||
+    face.cluster_status === 'candidate' ||
+    face.cluster_status === 'pending' ||
+    face.status === 'candidate'
+  ) {
+    return 'Unnamed suggestion';
+  }
+  return 'Anonymous face';
+}
+
+function faceAltText(
+  face: FaceObservationSummary,
+  identity: string,
+  assetTitle: string,
+  assetRef: number,
+): string {
+  const subject = assetTitle || `asset ${assetRef}`;
+  if (face.cluster_status === 'confirmed' && face.person_name && face.person_name.trim() !== '') {
+    return `Face of ${identity} on ${subject}`;
+  }
+  if (identity === 'Unnamed suggestion') {
+    return `Unnamed face suggestion on ${subject}`;
+  }
+  return `Face on ${subject}`;
 }
 
 export default function AssetPanel({ asset, loading, error, onClose, onUpdated }: AssetPanelProps) {
@@ -308,6 +360,62 @@ export default function AssetPanel({ asset, loading, error, onClose, onUpdated }
                 </ul>
               ) : (
                 <p className="hmcc-muted">No actions tagged.</p>
+              )}
+            </div>
+
+            <div className="hmcc-tag-section hmcc-asset-faces" aria-label="Detected faces">
+              <h3>Faces</h3>
+              {(asset.face_observations ?? []).length > 0 ? (
+                <>
+                  <p className="hmcc-muted">
+                    {(asset.face_observations ?? []).length}{' '}
+                    {(asset.face_observations ?? []).length === 1 ? 'face' : 'faces'} detected
+                  </p>
+                  <ul className="hmcc-face-grid hmcc-asset-face-grid" aria-label="Detected faces">
+                    {(asset.face_observations ?? []).map((face) => {
+                      const identity = faceIdentityLabel(face);
+                      const bbox =
+                        Array.isArray(face.bbox) &&
+                        face.bbox.length === 4 &&
+                        face.bbox.every((value) => typeof value === 'number' && Number.isFinite(value))
+                          ? face.bbox
+                          : null;
+                      return (
+                        <li
+                          key={face.id}
+                          className="hmcc-face-evidence hmcc-asset-face"
+                          data-testid={`asset-face-${face.id}`}
+                        >
+                          <div className="hmcc-face-crop">
+                            {face.crop_url ? (
+                              <img
+                                src={face.crop_url}
+                                alt={faceAltText(face, identity, asset.title, asset.ref)}
+                                loading="lazy"
+                              />
+                            ) : (
+                              <span className="hmcc-face-placeholder" aria-hidden="true">
+                                ?
+                              </span>
+                            )}
+                          </div>
+                          <p className="hmcc-face-caption">{identity}</p>
+                          <p className="hmcc-face-source">
+                            {faceEvidenceLabel(face)}
+                            {face.source ? ` · ${face.source}` : ''}
+                          </p>
+                          {bbox ? (
+                            <p className="hmcc-face-source">
+                              Bounding box: {bbox.join(', ')}
+                            </p>
+                          ) : null}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </>
+              ) : (
+                <p className="hmcc-muted">No faces detected for this asset.</p>
               )}
             </div>
 

@@ -11,6 +11,7 @@ import type {
 } from '../lib/types';
 import ReviewPage from './ReviewPage';
 import EventsPage from './EventsPage';
+import EventFinalizationActions from '../components/EventFinalizationActions';
 
 vi.mock('../lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../lib/api')>();
@@ -256,6 +257,18 @@ function createHarness(options: HarnessOptions = {}) {
           reopen_count: event.reopen_count,
         };
       }
+      case 'review.events.close_cards': {
+        event = {
+          ...event,
+          status: event.status === 'collecting' ? 'reviewing' : event.status,
+          cards_closed_at: '2026-12-17 12:00:00',
+        };
+        return { ...event, batches: batches.map((batch) => ({ ...batch })) };
+      }
+      case 'review.events.cancel': {
+        event = { ...event, status: 'cancelled' };
+        return { ...event, batches: batches.map((batch) => ({ ...batch })) };
+      }
       default:
         throw new Error(`unexpected action ${action}`);
     }
@@ -290,9 +303,11 @@ afterEach(() => {
 
 describe('Event finalization and reopen UI', () => {
   it('shows finalize/reopen controls only for lead capability', async () => {
-    const leadHarness = createHarness();
+    const leadHarness = createHarness({ event: { cards_closed_at: null } });
     renderReview(leadHarness, leadBootstrap);
     expect(await screen.findByRole('button', { name: /^finalize event$/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^close cards$/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^cancel event$/i })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /reopen event/i })).not.toBeInTheDocument();
 
     cleanup();
@@ -300,6 +315,8 @@ describe('Event finalization and reopen UI', () => {
     renderReview(reviewerHarness, reviewerBootstrap);
     expect((await screen.findAllByText('B.JPG')).length).toBeGreaterThan(0);
     expect(screen.queryByRole('button', { name: /finalize event/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /close cards/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /cancel event/i })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /reopen event/i })).not.toBeInTheDocument();
 
     cleanup();
@@ -307,6 +324,86 @@ describe('Event finalization and reopen UI', () => {
     renderReview(viewerHarness, viewerBootstrap);
     expect(await screen.findByText(/review unavailable/i)).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /finalize event/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /close cards/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /cancel event/i })).not.toBeInTheDocument();
+  });
+
+  it('closes cards after confirmation and unlocks finalization', async () => {
+    const harness = createHarness({
+      event: { status: 'collecting', cards_closed_at: null },
+    });
+    renderReview(harness, leadBootstrap);
+    fireEvent.click(await screen.findByRole('button', { name: /^close cards$/i }));
+
+    const dialog = await screen.findByRole('dialog', { name: /close cards/i });
+    expect(within(dialog).getByText(/no more cards can be uploaded/i)).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole('button', { name: /confirm close cards/i }));
+
+    await waitFor(() => {
+      expect(mockedApiCall).toHaveBeenCalledWith('review.events.close_cards', { event_id: 7 });
+    });
+    expect((await screen.findAllByText(/cards are closed/i)).length).toBeGreaterThanOrEqual(1);
+    expect(screen.queryByRole('button', { name: /^close cards$/i })).not.toBeInTheDocument();
+
+    fireEvent.click(await screen.findByRole('button', { name: /^finalize event$/i }));
+    const finalizeDialog = await screen.findByRole('dialog', { name: /finalize event/i });
+    await waitFor(() => {
+      expect(
+        within(finalizeDialog).getByRole('button', { name: /confirm finalize/i }),
+      ).not.toBeDisabled();
+    });
+    expect(within(finalizeDialog).queryByText(/cards are not closed yet/i)).not.toBeInTheDocument();
+  });
+
+  it('cancels an event after an irreversible warning confirmation', async () => {
+    const harness = createHarness({ event: { status: 'collecting', cards_closed_at: null } });
+    renderReview(harness, leadBootstrap);
+    fireEvent.click(await screen.findByRole('button', { name: /^cancel event$/i }));
+
+    const dialog = await screen.findByRole('dialog', { name: /cancel event/i });
+    expect(within(dialog).getByText(/irreversible|cannot be undone/i)).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole('button', { name: /confirm cancel event/i }));
+
+    await waitFor(() => {
+      expect(mockedApiCall).toHaveBeenCalledWith('review.events.cancel', { event_id: 7 });
+    });
+    expect(await screen.findByText(/event cancelled/i)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^finalize event$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^close cards$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^cancel event$/i })).not.toBeInTheDocument();
+  });
+
+  it('closes finalize with Escape, traps focus and disables review keyboard shortcuts while open', async () => {
+    const items = defaultItems().map((item) => ({ ...item, can_decide: true }));
+    const harness = createHarness({ items });
+    renderReview(harness, leadBootstrap);
+    const finalizeButton = await screen.findByRole('button', { name: /^finalize event$/i });
+    finalizeButton.focus();
+    fireEvent.click(finalizeButton);
+
+    const dialog = await screen.findByRole('dialog', { name: /finalize event/i });
+    await waitFor(() => {
+      expect(dialog.contains(document.activeElement)).toBe(true);
+    });
+    const dialogButtons = within(dialog).getAllByRole('button');
+    const firstButton = dialogButtons[0];
+    const lastButton = dialogButtons[dialogButtons.length - 1];
+    lastButton.focus();
+    fireEvent.keyDown(window, { key: 'Tab' });
+    expect(document.activeElement).toBe(firstButton);
+
+    fireEvent.keyDown(window, { key: 'k' });
+    fireEvent.keyDown(window, { key: 'r' });
+    fireEvent.keyDown(window, { key: 'd' });
+    fireEvent.keyDown(window, { key: 'u' });
+    expect(screen.getByRole('dialog', { name: /finalize event/i })).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    expect(mockedApiCall).not.toHaveBeenCalledWith('review.items.decide', expect.anything());
+    expect(mockedApiCall).not.toHaveBeenCalledWith('review.items.defer', expect.anything());
+    expect(document.activeElement).toBe(finalizeButton);
   });
 
   it('shows precise blockers and disables finalization when preconditions fail', async () => {
@@ -405,13 +502,16 @@ describe('Event finalization and reopen UI', () => {
   });
 
   it('reopens a finalized event before deadline after warning about changed filenames', async () => {
+    const futureMs = Date.UTC(2099, 0, 15, 5, 0, 0); // 13:00 in Asia/Hong_Kong
     const harness = createHarness({
       event: {
         status: 'finalized',
         final_collection_id: 555,
         finalized_by: 2,
         finalized_at: '2026-12-17 13:00:00',
+        timezone: 'Asia/Hong_Kong',
         quarantine_deadline: '2099-01-15 13:00:00',
+        quarantine_deadline_ts: Math.floor(futureMs / 1000),
       },
     });
     renderReview(harness, leadBootstrap);
@@ -421,6 +521,11 @@ describe('Event finalization and reopen UI', () => {
 
     const dialog = await screen.findByRole('dialog', { name: /reopen event/i });
     expect(within(dialog).getByText(/filenames may change|exported.*change/i)).toBeInTheDocument();
+    expect(within(dialog).getByText(/quarantine purge deadline/i)).toHaveTextContent(/15 Jan 2099/);
+    expect(within(dialog).getByText(/quarantine purge deadline/i)).toHaveTextContent(/13:00/);
+    expect(within(dialog).getByText(/quarantine purge deadline/i)).toHaveTextContent(
+      /Asia\/Hong_Kong/,
+    );
     fireEvent.click(within(dialog).getByRole('button', { name: /confirm reopen/i }));
 
     await waitFor(() => {
@@ -431,11 +536,14 @@ describe('Event finalization and reopen UI', () => {
   });
 
   it('disables reopen after the quarantine purge deadline and hides controls from non-leads on EventsPage', async () => {
+    const pastMs = Date.UTC(2000, 0, 1, 0, 0, 0);
     const harness = createHarness({
       event: {
         status: 'finalized',
         final_collection_id: 555,
+        timezone: 'Asia/Hong_Kong',
         quarantine_deadline: '2000-01-01 00:00:00',
+        quarantine_deadline_ts: Math.floor(pastMs / 1000),
       },
     });
     renderReview(harness, leadBootstrap);
@@ -444,12 +552,14 @@ describe('Event finalization and reopen UI', () => {
     expect(screen.getByText(/deadline.*passed|no longer.*reopen/i)).toBeInTheDocument();
 
     cleanup();
+    const futureMs = Date.UTC(2099, 0, 15, 5, 0, 0);
     const eventsHarness = createHarness({
       event: {
         status: 'finalized',
         final_collection_id: 555,
+        timezone: 'Asia/Hong_Kong',
         earliest_purge_after: '2099-01-15 13:00:00',
-        quarantine_deadline: '2099-01-15 13:00:00',
+        earliest_purge_after_ts: Math.floor(futureMs / 1000),
       },
     });
     mockedApiCall.mockImplementation(
@@ -465,5 +575,109 @@ describe('Event finalization and reopen UI', () => {
     render(<EventsPage bootstrap={reviewerBootstrap} />);
     await screen.findByText('Sunday Celebration');
     expect(screen.queryByRole('button', { name: /reopen event|finalize event/i })).not.toBeInTheDocument();
+  });
+
+  it('clears dialog and result state when the selected event changes', async () => {
+    const eventA = makeEvent({ id: 7, display_name: 'Sunday Celebration' });
+    const eventB = makeEvent({ id: 8, display_name: 'Christmas Service', event_date: '2026-12-24' });
+    mockedApiCall.mockImplementation(async (action) => {
+      if (action === 'review.events.get') {
+        return { ...eventA, batches: [makeBatch()] };
+      }
+      if (action === 'review.items.list') {
+        const items = defaultItems();
+        return {
+          event_id: 7,
+          event_status: 'reviewing',
+          event: eventA,
+          batch_id: null,
+          batch: null,
+          items,
+          counts: computeCounts(items),
+          progress: { total: 3, resolved: 3, remaining: 0, percent: 100 },
+          filtered_total: 3,
+        };
+      }
+      if (action === 'review.events.finalize') {
+        return {
+          event: { ...eventA, status: 'finalized', final_collection_id: 555 },
+          event_id: 7,
+          status: 'finalized',
+          final_collection_id: 555,
+          final_collection_name: 'A Final Collection',
+          kept_count: 2,
+          rejected_count: 1,
+          kept: [{ final_filename: 'a-final.jpg' }],
+        };
+      }
+      throw new Error(`unexpected action ${action}`);
+    });
+
+    const { rerender } = render(
+      <EventFinalizationActions event={eventA} bootstrap={leadBootstrap} />,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: /^finalize event$/i }));
+    const dialog = await screen.findByRole('dialog', { name: /finalize event/i });
+    fireEvent.click(within(dialog).getByRole('button', { name: /confirm finalize/i }));
+    expect(await screen.findByText(/a-final\.jpg/i)).toBeInTheDocument();
+
+    rerender(<EventFinalizationActions event={eventB} bootstrap={leadBootstrap} />);
+    await waitFor(() => {
+      expect(screen.queryByText(/a-final\.jpg/i)).not.toBeInTheDocument();
+      expect(screen.queryByText(/final collection #555/i)).not.toBeInTheDocument();
+    });
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
+  it('ignores stale finalize detail responses from a previously selected event', async () => {
+    const eventA = makeEvent({ id: 7, display_name: 'Sunday Celebration' });
+    const eventB = makeEvent({ id: 8, display_name: 'Christmas Service', event_date: '2026-12-24' });
+    let resolveDetailA!: (value: unknown) => void;
+    const detailA = new Promise((resolve) => {
+      resolveDetailA = resolve;
+    });
+    mockedApiCall.mockImplementation(async (action, input) => {
+      if (action === 'review.events.get') {
+        if ((input as { event_id?: number }).event_id === 7) {
+          return detailA;
+        }
+        return { ...eventB, batches: [makeBatch({ event_id: 8, card_label: 'Event B Batch' })] };
+      }
+      if (action === 'review.items.list') {
+        const items = defaultItems();
+        return {
+          event_id: (input as { event_id?: number }).event_id ?? 7,
+          event_status: 'reviewing',
+          event: (input as { event_id?: number }).event_id === 8 ? eventB : eventA,
+          batch_id: null,
+          batch: null,
+          items,
+          counts: computeCounts(items),
+          progress: { total: 3, resolved: 3, remaining: 0, percent: 100 },
+          filtered_total: 3,
+        };
+      }
+      throw new Error(`unexpected action ${action}`);
+    });
+
+    const { rerender } = render(
+      <EventFinalizationActions event={eventA} bootstrap={leadBootstrap} />,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: /^finalize event$/i }));
+    await waitFor(() => {
+      expect(mockedApiCall).toHaveBeenCalledWith('review.events.get', { event_id: 7 });
+    });
+
+    rerender(<EventFinalizationActions event={eventB} bootstrap={leadBootstrap} />);
+    expect(await screen.findByRole('button', { name: /^finalize event$/i })).toBeInTheDocument();
+    resolveDetailA({ ...eventA, batches: [makeBatch()] });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /^finalize event$/i }));
+    const dialog = await screen.findByRole('dialog', { name: /finalize event/i });
+    expect(within(dialog).getByText(/2026-12-24/)).toBeInTheDocument();
+    expect(within(dialog).queryByText(/2026-12-17/)).not.toBeInTheDocument();
   });
 });

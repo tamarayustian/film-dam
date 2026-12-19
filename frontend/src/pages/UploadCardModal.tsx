@@ -1,6 +1,8 @@
-import { useMemo, useRef, useState, type DragEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import { apiCall, apiUpload } from '../lib/api';
+import { isEventWritableForUpload } from '../lib/events';
 import type { BatchSummary, ReviewEvent, UploadedItem } from '../lib/types';
+import Dialog from '../components/Dialog';
 
 export const ACCEPTED_EXTENSIONS = [
   'jpg',
@@ -94,11 +96,15 @@ export default function UploadCardModal({
   onClose,
   onBatchClosed,
 }: UploadCardModalProps) {
+  const writableEvents = useMemo(
+    () => events.filter((candidate) => isEventWritableForUpload(candidate)),
+    [events],
+  );
   const [eventId, setEventId] = useState<string>(() => {
-    if (initialEventId !== null) {
+    if (initialEventId !== null && writableEvents.some((ev) => ev.id === initialEventId)) {
       return String(initialEventId);
     }
-    return events.length > 0 ? String(events[0].id) : '';
+    return writableEvents.length > 0 ? String(writableEvents[0].id) : '';
   });
   const [cardLabel, setCardLabel] = useState('');
   const [offsetMinutes, setOffsetMinutes] = useState('0');
@@ -108,7 +114,18 @@ export default function UploadCardModal({
   const [closing, setClosing] = useState(false);
   const [closed, setClosed] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [closeConfirmOpen, setCloseConfirmOpen] = useState(false);
   const counter = useRef(0);
+
+  useEffect(() => {
+    if (batchId !== null) {
+      return;
+    }
+    if (writableEvents.some((ev) => String(ev.id) === eventId)) {
+      return;
+    }
+    setEventId(writableEvents.length > 0 ? String(writableEvents[0].id) : '');
+  }, [batchId, eventId, writableEvents]);
 
   const hasQueued = useMemo(() => queue.some((entry) => entry.status === 'queued'), [queue]);
   const canClose = useMemo(() => {
@@ -119,7 +136,7 @@ export default function UploadCardModal({
   }, [batchId, queue, closed]);
 
   function addFiles(fileList: FileList | File[] | null) {
-    if (!fileList) {
+    if (!fileList || working || closed) {
       return;
     }
     const files = Array.from(fileList);
@@ -178,7 +195,7 @@ export default function UploadCardModal({
   }
 
   async function handleUpload() {
-    if (working) {
+    if (working || closing) {
       return;
     }
     const pending = queue.filter((entry) => entry.status === 'queued');
@@ -190,7 +207,7 @@ export default function UploadCardModal({
     let currentBatchId = batchId;
     try {
       if (currentBatchId === null) {
-        if (!eventId) {
+        if (!eventId || !writableEvents.some((ev) => String(ev.id) === eventId)) {
           throw new Error('Select an event before uploading.');
         }
         if (!cardLabel.trim()) {
@@ -216,7 +233,7 @@ export default function UploadCardModal({
   }
 
   async function handleRetry(entry: QueueEntry) {
-    if (batchId === null || working) {
+    if (batchId === null || working || closing) {
       return;
     }
     setError(null);
@@ -229,7 +246,7 @@ export default function UploadCardModal({
   }
 
   async function handleCloseBatch() {
-    if (batchId === null || closing || !canClose) {
+    if (batchId === null || closing || !canClose || working) {
       return;
     }
     setClosing(true);
@@ -245,17 +262,59 @@ export default function UploadCardModal({
     }
   }
 
+  function requestClose() {
+    if (working || closing) {
+      return;
+    }
+    if (batchId !== null && !closed) {
+      setError(null);
+      setCloseConfirmOpen(true);
+      return;
+    }
+    onClose();
+  }
+
+  async function confirmCloseWithoutFinishing() {
+    if (working || closing) {
+      return;
+    }
+    if (batchId === null || closed) {
+      setCloseConfirmOpen(false);
+      onClose();
+      return;
+    }
+    setClosing(true);
+    setError(null);
+    try {
+      const batch = await apiCall<BatchSummary>('review.batches.close', { batch_id: batchId });
+      setClosed(true);
+      onBatchClosed?.(batch);
+      setCloseConfirmOpen(false);
+      onClose();
+    } catch (err) {
+      setError(errorMessage(err, 'Could not close the upload batch.'));
+      setCloseConfirmOpen(false);
+    } finally {
+      setClosing(false);
+    }
+  }
+
   return (
-    <div className="hmcc-modal-backdrop">
-      <div
+    <>
+      <Dialog
+        labelledBy="hmcc-upload-card-title"
         className="hmcc-modal"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="hmcc-upload-card-title"
+        onClose={requestClose}
+        closeDisabled={working || closing}
       >
         <div className="hmcc-modal-header">
           <h2 id="hmcc-upload-card-title">Upload Card</h2>
-          <button type="button" className="hmcc-button" onClick={onClose}>
+          <button
+            type="button"
+            className="hmcc-button"
+            onClick={requestClose}
+            disabled={working || closing}
+          >
             Close
           </button>
         </div>
@@ -268,16 +327,19 @@ export default function UploadCardModal({
               onChange={(event) => setEventId(event.target.value)}
               disabled={batchId !== null || working}
             >
-              {events.length === 0 ? (
-                <option value="">No events available</option>
+              {writableEvents.length === 0 ? (
+                <option value="">No events available for upload</option>
               ) : (
-                events.map((ev) => (
+                writableEvents.map((ev) => (
                   <option key={ev.id} value={String(ev.id)}>
                     {ev.event_date} — {ev.display_name}
                   </option>
                 ))
               )}
             </select>
+            {writableEvents.length === 0 ? (
+              <small className="hmcc-muted">No open events are accepting card uploads.</small>
+            ) : null}
           </label>
 
           <label className="hmcc-field">
@@ -398,7 +460,63 @@ export default function UploadCardModal({
             {closing ? 'Closing…' : 'Done uploading'}
           </button>
         </div>
-      </div>
-    </div>
+      </Dialog>
+
+      {closeConfirmOpen ? (
+        <Dialog
+          labelledBy="hmcc-upload-close-title"
+          className="hmcc-modal hmcc-upload-close-modal"
+          onClose={() => {
+            if (!closing) {
+              setCloseConfirmOpen(false);
+            }
+          }}
+          closeDisabled={closing}
+        >
+          <div className="hmcc-modal-header">
+            <h2 id="hmcc-upload-close-title">Batch is still open</h2>
+            <button
+              type="button"
+              className="hmcc-button"
+              onClick={() => setCloseConfirmOpen(false)}
+              disabled={closing}
+            >
+              Close
+            </button>
+          </div>
+          <p>
+            This card batch has not been closed yet. Keep uploading and use Done uploading when
+            finished, or close without finishing.
+          </p>
+          <p className="hmcc-muted">
+            Closing without finishing closes the batch on the server with the files already uploaded
+            so it can be analyzed. Any remaining files will not be uploaded.
+          </p>
+          {error ? (
+            <p className="hmcc-error" role="alert">
+              {error}
+            </p>
+          ) : null}
+          <div className="hmcc-modal-actions">
+            <button
+              type="button"
+              className="hmcc-button hmcc-button-primary"
+              onClick={() => setCloseConfirmOpen(false)}
+              disabled={closing}
+            >
+              Keep uploading
+            </button>
+            <button
+              type="button"
+              className="hmcc-button hmcc-button-danger"
+              onClick={() => void confirmCloseWithoutFinishing()}
+              disabled={closing || working}
+            >
+              {closing ? 'Closing…' : 'Close without finishing'}
+            </button>
+          </div>
+        </Dialog>
+      ) : null}
+    </>
   );
 }

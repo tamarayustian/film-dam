@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { apiCall } from '../lib/api';
 import type {
   ActionBackfillResult,
@@ -227,12 +227,18 @@ export default function ActionsPage({ bootstrap: bootstrapProp = null }: Actions
   const [backfillLoading, setBackfillLoading] = useState(false);
   const [backfillError, setBackfillError] = useState<string | null>(null);
   const [backfillResult, setBackfillResult] = useState<ActionBackfillResult | null>(null);
+  const searchGenerationRef = useRef(0);
+  const loadMoreRequestRef = useRef(0);
 
   useEffect(() => {
     if (!canReview) {
       return;
     }
     let cancelled = false;
+    const generation = ++searchGenerationRef.current;
+    loadMoreRequestRef.current += 1;
+    setLoadingMore(false);
+    setSelectedIds(new Set());
     async function loadFirstPage() {
       setLoading(true);
       setError(null);
@@ -243,22 +249,22 @@ export default function ActionsPage({ bootstrap: bootstrapProp = null }: Actions
           page: 1,
           per_page: PAGE_SIZE,
         });
-        if (cancelled) {
+        if (cancelled || generation !== searchGenerationRef.current) {
           return;
         }
         setItems(Array.isArray(result.items) ? result.items : []);
         setTotal(typeof result.total === 'number' ? result.total : 0);
         setPage(1);
-        setSelectedIds(new Set());
       } catch (err) {
-        if (cancelled) {
+        if (cancelled || generation !== searchGenerationRef.current) {
           return;
         }
+        setSelectedIds(new Set());
         setItems([]);
         setTotal(0);
         setError(errorMessage(err, 'Could not load pending action suggestions.'));
       } finally {
-        if (!cancelled) {
+        if (!cancelled && generation === searchGenerationRef.current) {
           setLoading(false);
         }
       }
@@ -384,19 +390,24 @@ export default function ActionsPage({ bootstrap: bootstrapProp = null }: Actions
   }
 
   async function handleLoadMore() {
-    if (loadingMore) {
+    if (loadingMore || loading) {
       return;
     }
+    const generation = searchGenerationRef.current;
+    const requestId = ++loadMoreRequestRef.current;
+    const nextPage = page + 1;
+    const filters = buildPendingFilters(eventFilter, minConfidenceFilter, labelFilter);
     setLoadingMore(true);
     setError(null);
     try {
-      const nextPage = page + 1;
-      const filters = buildPendingFilters(eventFilter, minConfidenceFilter, labelFilter);
       const result = await apiCall<ActionPendingResult>('actions.pending', {
         filters,
         page: nextPage,
         per_page: PAGE_SIZE,
       });
+      if (generation !== searchGenerationRef.current || requestId !== loadMoreRequestRef.current) {
+        return;
+      }
       setItems((current) => {
         const seen = new Set(current.map((entry) => entry.id));
         const additions = (result.items ?? []).filter((entry) => !seen.has(entry.id));
@@ -405,9 +416,14 @@ export default function ActionsPage({ bootstrap: bootstrapProp = null }: Actions
       setTotal((current) => (typeof result.total === 'number' ? result.total : current));
       setPage(nextPage);
     } catch (err) {
+      if (generation !== searchGenerationRef.current || requestId !== loadMoreRequestRef.current) {
+        return;
+      }
       setError(errorMessage(err, 'Could not load more suggestions.'));
     } finally {
-      setLoadingMore(false);
+      if (requestId === loadMoreRequestRef.current) {
+        setLoadingMore(false);
+      }
     }
   }
 

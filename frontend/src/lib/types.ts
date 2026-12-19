@@ -47,6 +47,7 @@ export interface FaceObservationSummary {
   crop_url: string;
   cluster_id: number | null;
   cluster_status: string | null;
+  status?: string | null;
   pending_suggestion?: boolean;
   person_id: number | null;
   person_name: string | null;
@@ -125,8 +126,10 @@ export interface ReviewEvent {
   finalized_by?: number | null;
   finalized_at?: string | null;
   quarantine_deadline?: string | null;
+  quarantine_deadline_ts?: number | null;
   reopen_count?: number;
   earliest_purge_after?: string | null;
+  earliest_purge_after_ts?: number | null;
   created_by: number | null;
   created_at: string;
   updated_at: string;

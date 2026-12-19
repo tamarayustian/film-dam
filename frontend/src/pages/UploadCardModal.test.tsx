@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { apiCall, apiUpload } from '../lib/api';
 import type { BatchSummary, ReviewEvent, UploadedItem } from '../lib/types';
 import UploadCardModal from './UploadCardModal';
@@ -209,5 +209,111 @@ describe('UploadCardModal', () => {
     expect(mockedApiUpload).toHaveBeenCalledTimes(2);
     const createCalls = mockedApiCall.mock.calls.filter((call) => call[0] === 'review.batches.create');
     expect(createCalls).toHaveLength(1);
+  });
+
+  it('only lists writable events in the event selector', () => {
+    const events: ReviewEvent[] = [
+      event,
+      { ...event, id: 8, display_name: 'Cards Closed', cards_closed_at: '2026-12-17 12:00:00' },
+      { ...event, id: 9, display_name: 'Finalized Event', status: 'finalized' },
+      { ...event, id: 10, display_name: 'Cancelled Event', status: 'cancelled' },
+      { ...event, id: 11, display_name: 'Reopened Event', status: 'reopened' },
+      { ...event, id: 12, display_name: 'Reviewing Event', status: 'reviewing' },
+    ];
+    mockedApiCall.mockImplementation(async (action) => {
+      throw new Error(`unexpected action ${action}`);
+    });
+
+    render(
+      <UploadCardModal events={events} initialEventId={event.id} onClose={() => undefined} />,
+    );
+    const select = screen.getByLabelText(/^event$/i) as HTMLSelectElement;
+    const labels = Array.from(select.options).map((option) => option.textContent ?? '');
+    expect(labels).toHaveLength(2);
+    expect(labels.join(' ')).toContain('Sunday Celebration');
+    expect(labels.join(' ')).toContain('Reviewing Event');
+    expect(labels.join(' ')).not.toMatch(/Cards Closed|Finalized|Cancelled|Reopened/);
+  });
+
+  it('disables Close during an active upload and guards Escape', async () => {
+    let resolveUpload!: (item: UploadedItem) => void;
+    const uploadPromise = new Promise<UploadedItem>((resolve) => {
+      resolveUpload = resolve;
+    });
+    mockedApiCall.mockImplementation(async (action) => {
+      if (action === 'review.batches.create') {
+        return batch;
+      }
+      throw new Error(`unexpected action ${action}`);
+    });
+    mockedApiUpload.mockImplementation(() => uploadPromise);
+    const onClose = vi.fn();
+
+    render(
+      <UploadCardModal events={[event]} initialEventId={event.id} onClose={onClose} />,
+    );
+    fireEvent.change(screen.getByLabelText(/card label/i), { target: { value: 'Camera A' } });
+    chooseFiles([new File(['one'], 'first.jpg', { type: 'image/jpeg' })]);
+    fireEvent.click(screen.getByRole('button', { name: /upload files/i }));
+
+    await waitFor(() => expect(mockedApiUpload).toHaveBeenCalledTimes(1));
+    const closeButton = screen.getByRole('button', { name: /^close$/i });
+    expect(closeButton).toBeDisabled();
+    fireEvent.click(closeButton);
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onClose).not.toHaveBeenCalled();
+
+    resolveUpload(uploaded('first.jpg'));
+    await waitFor(() => expect(screen.getByRole('button', { name: /^close$/i })).toBeEnabled());
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('prevents silently abandoning an open batch and offers keep uploading or close without finishing', async () => {
+    mockedApiCall.mockImplementation(async (action) => {
+      if (action === 'review.batches.create') {
+        return batch;
+      }
+      if (action === 'review.batches.close') {
+        return { ...batch, status: 'analyzing', upload_closed_at: '2026-12-17 09:10:00' };
+      }
+      throw new Error(`unexpected action ${action}`);
+    });
+    mockedApiUpload.mockImplementation(async () => uploaded('first.jpg'));
+    const onClose = vi.fn();
+    const onBatchClosed = vi.fn();
+
+    render(
+      <UploadCardModal
+        events={[event]}
+        initialEventId={event.id}
+        onClose={onClose}
+        onBatchClosed={onBatchClosed}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText(/card label/i), { target: { value: 'Camera A' } });
+    chooseFiles([new File(['one'], 'first.jpg', { type: 'image/jpeg' })]);
+    fireEvent.click(screen.getByRole('button', { name: /upload files/i }));
+    await waitFor(() => expect(screen.getByText(/uploaded/i)).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole('button', { name: /^close$/i }));
+    expect(onClose).not.toHaveBeenCalled();
+    const confirmDialog = await screen.findByRole('dialog', { name: /batch is still open/i });
+    expect(within(confirmDialog).getByRole('button', { name: /keep uploading/i })).toBeInTheDocument();
+    fireEvent.click(within(confirmDialog).getByRole('button', { name: /keep uploading/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: /batch is still open/i })).not.toBeInTheDocument();
+    });
+    expect(screen.getByRole('dialog', { name: /upload card/i })).toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: /^close$/i }));
+    const confirmAgain = await screen.findByRole('dialog', { name: /batch is still open/i });
+    fireEvent.click(within(confirmAgain).getByRole('button', { name: /close without finishing/i }));
+
+    await waitFor(() => {
+      expect(mockedApiCall).toHaveBeenCalledWith('review.batches.close', { batch_id: 55 });
+      expect(onBatchClosed).toHaveBeenCalled();
+      expect(onClose).toHaveBeenCalled();
+    });
   });
 });

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { apiCall } from '../lib/api';
 import type { BootstrapData, JobStatus, JobsListResult, JobSummary } from '../lib/types';
 import { useBootstrap } from '../hooks/useBootstrap';
@@ -103,12 +103,17 @@ export default function JobsPage({ bootstrap: bootstrapProp = null }: JobsPagePr
   const [retryingIds, setRetryingIds] = useState<Set<number>>(() => new Set());
   const [actionError, setActionError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const searchGenerationRef = useRef(0);
+  const loadMoreRequestRef = useRef(0);
 
   useEffect(() => {
     if (!canAdmin) {
       return;
     }
     let cancelled = false;
+    const generation = ++searchGenerationRef.current;
+    loadMoreRequestRef.current += 1;
+    setLoadingMore(false);
     async function loadFirstPage() {
       setLoading(true);
       setError(null);
@@ -118,7 +123,7 @@ export default function JobsPage({ bootstrap: bootstrapProp = null }: JobsPagePr
           input.status = statusFilter;
         }
         const result = await apiCall<JobsListResult>('jobs.list', input);
-        if (cancelled) {
+        if (cancelled || generation !== searchGenerationRef.current) {
           return;
         }
         setItems(Array.isArray(result.items) ? result.items : []);
@@ -127,7 +132,7 @@ export default function JobsPage({ bootstrap: bootstrapProp = null }: JobsPagePr
         setTotalPages(totalPagesFromResult(result, PAGE_SIZE));
         setPage(1);
       } catch (err) {
-        if (cancelled) {
+        if (cancelled || generation !== searchGenerationRef.current) {
           return;
         }
         setItems([]);
@@ -136,7 +141,7 @@ export default function JobsPage({ bootstrap: bootstrapProp = null }: JobsPagePr
         setCounts(emptyCounts());
         setError(errorMessage(err, 'Could not load background jobs.'));
       } finally {
-        if (!cancelled) {
+        if (!cancelled && generation === searchGenerationRef.current) {
           setLoading(false);
         }
       }
@@ -148,18 +153,23 @@ export default function JobsPage({ bootstrap: bootstrapProp = null }: JobsPagePr
   }, [canAdmin, statusFilter, reloadKey]);
 
   async function loadMore() {
-    if (loadingMore) {
+    if (loadingMore || loading) {
       return;
     }
+    const generation = searchGenerationRef.current;
+    const requestId = ++loadMoreRequestRef.current;
+    const nextPage = page + 1;
     setLoadingMore(true);
     setActionError(null);
     try {
-      const nextPage = page + 1;
       const input: Record<string, unknown> = { page: nextPage, per_page: PAGE_SIZE };
       if (statusFilter) {
         input.status = statusFilter;
       }
       const result = await apiCall<JobsListResult>('jobs.list', input);
+      if (generation !== searchGenerationRef.current || requestId !== loadMoreRequestRef.current) {
+        return;
+      }
       setItems((current) => {
         const seen = new Set(current.map((entry) => entry.id));
         const additions = (result.items ?? []).filter((entry) => !seen.has(entry.id));
@@ -172,9 +182,14 @@ export default function JobsPage({ bootstrap: bootstrapProp = null }: JobsPagePr
       setTotalPages(totalPagesFromResult(result, PAGE_SIZE));
       setPage(nextPage);
     } catch (err) {
+      if (generation !== searchGenerationRef.current || requestId !== loadMoreRequestRef.current) {
+        return;
+      }
       setActionError(errorMessage(err, 'Could not load more jobs.'));
     } finally {
-      setLoadingMore(false);
+      if (requestId === loadMoreRequestRef.current) {
+        setLoadingMore(false);
+      }
     }
   }
 
@@ -211,6 +226,7 @@ export default function JobsPage({ bootstrap: bootstrapProp = null }: JobsPagePr
       setNotice(`Job #${job.id} queued for retry.`);
       // Refresh every currently loaded page instead of resetting to page 1 so
       // a retry on a later page never discards already-loaded jobs.
+      const refreshGeneration = searchGenerationRef.current;
       try {
         const refreshPageCount = page;
         const refreshFilter = statusFilter;
@@ -225,6 +241,9 @@ export default function JobsPage({ bootstrap: bootstrapProp = null }: JobsPagePr
             input.status = refreshFilter;
           }
           const result = await apiCall<JobsListResult>('jobs.list', input);
+          if (refreshGeneration !== searchGenerationRef.current) {
+            return;
+          }
           for (const entry of result.items ?? []) {
             if (!seen.has(entry.id)) {
               seen.add(entry.id);
@@ -244,6 +263,9 @@ export default function JobsPage({ bootstrap: bootstrapProp = null }: JobsPagePr
         setCounts(latestCounts);
         setTotalPages(latestTotalPages);
       } catch (refreshErr) {
+        if (refreshGeneration !== searchGenerationRef.current) {
+          return;
+        }
         setActionError(
           errorMessage(refreshErr, 'Job was retried, but the job list could not be refreshed.'),
         );

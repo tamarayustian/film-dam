@@ -89,6 +89,12 @@ export function useReviewKeyboard<T extends ReviewKeyboardItem>({
       if (event.defaultPrevented || event.isComposing) {
         return;
       }
+      if (
+        typeof document !== 'undefined' &&
+        document.querySelector('[role="dialog"][aria-modal="true"]')
+      ) {
+        return;
+      }
       if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) {
         return;
       }

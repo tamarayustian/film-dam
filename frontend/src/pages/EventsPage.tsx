@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { apiCall } from '../lib/api';
+import { isEventWritableForUpload } from '../lib/events';
 import type { BootstrapData, ReviewEvent } from '../lib/types';
 import { useBootstrap } from '../hooks/useBootstrap';
 import EventFinalizationActions from '../components/EventFinalizationActions';
@@ -31,6 +32,15 @@ export default function EventsPage({ bootstrap: bootstrapProp = null }: EventsPa
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
   const [modalEventId, setModalEventId] = useState<number | null>(null);
+  const isLead = bootstrap?.capabilities.manage_events === true;
+  const canUpload = bootstrap?.capabilities.review === true || isLead;
+  const writableEvents = events.filter((ev) => isEventWritableForUpload(ev));
+
+  useEffect(() => {
+    if (modalEventId !== null && !canUpload) {
+      setModalEventId(null);
+    }
+  }, [canUpload, modalEventId]);
 
   useEffect(() => {
     let cancelled = false;
@@ -96,19 +106,21 @@ export default function EventsPage({ bootstrap: bootstrapProp = null }: EventsPa
           <h1 id="hmcc-events-heading">Events</h1>
           <p className="hmcc-muted">Review events, upload captured cards and track review progress.</p>
         </div>
-        <button
-          type="button"
-          className="hmcc-button hmcc-button-primary"
-          onClick={() => {
-            setShowNewEvent((value) => !value);
-            setCreateError(null);
-          }}
-        >
-          {showNewEvent ? 'Cancel new event' : 'New Event'}
-        </button>
+        {isLead ? (
+          <button
+            type="button"
+            className="hmcc-button hmcc-button-primary"
+            onClick={() => {
+              setShowNewEvent((value) => !value);
+              setCreateError(null);
+            }}
+          >
+            {showNewEvent ? 'Cancel new event' : 'New Event'}
+          </button>
+        ) : null}
       </div>
 
-      {showNewEvent ? (
+      {isLead && showNewEvent ? (
         <form className="hmcc-new-event" onSubmit={handleCreateEvent} aria-label="New event">
           <label className="hmcc-field">
             <span>Event date</span>
@@ -202,14 +214,17 @@ export default function EventsPage({ bootstrap: bootstrapProp = null }: EventsPa
                     ? 'Continue review'
                     : 'Review event'}
                 </a>
-                <button
-                  type="button"
-                  className="hmcc-button"
-                  onClick={() => setModalEventId(ev.id)}
-                >
-                  Upload card
-                </button>
+                {canUpload && isEventWritableForUpload(ev) ? (
+                  <button
+                    type="button"
+                    className="hmcc-button"
+                    onClick={() => setModalEventId(ev.id)}
+                  >
+                    Upload card
+                  </button>
+                ) : null}
                 <EventFinalizationActions
+                  key={ev.id}
                   event={ev}
                   bootstrap={bootstrap}
                   onChanged={() => setReloadKey((key) => key + 1)}
@@ -220,9 +235,9 @@ export default function EventsPage({ bootstrap: bootstrapProp = null }: EventsPa
         </ul>
       )}
 
-      {modalEventId !== null ? (
+      {modalEventId !== null && canUpload ? (
         <UploadCardModal
-          events={events}
+          events={writableEvents}
           initialEventId={modalEventId}
           onClose={() => setModalEventId(null)}
           onBatchClosed={() => setReloadKey((key) => key + 1)}

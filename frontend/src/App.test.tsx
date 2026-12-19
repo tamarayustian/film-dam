@@ -118,6 +118,21 @@ describe('App shell', () => {
     expect(screen.queryByText('Jobs')).not.toBeInTheDocument();
   });
 
+  it('hides the Library nav item and route when the library capability is unavailable', () => {
+    render(
+      <App
+        bootstrap={bootstrapWith({
+          library: false,
+          review: true,
+          people: false,
+          actions: false,
+        })}
+      />,
+    );
+    expect(screen.queryByRole('link', { name: 'Library' })).not.toBeInTheDocument();
+    expect(screen.getByText(/select a workspace/i)).toBeInTheDocument();
+  });
+
   it('shows Jobs only with the jobs capability and routes #jobs to the Jobs page', () => {
     expect(parseHashRoute('#jobs')).toEqual({ page: 'jobs' });
 

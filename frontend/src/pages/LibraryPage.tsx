@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { apiCall } from '../lib/api';
 import type {
   AssetDetail,
@@ -79,14 +79,23 @@ export default function LibraryPage({ bootstrap: bootstrapProp = null }: Library
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [searchReloadKey, setSearchReloadKey] = useState(0);
 
   const [selectedRef, setSelectedRef] = useState<number | null>(null);
   const [selectedAsset, setSelectedAsset] = useState<AssetDetail | null>(null);
   const [assetLoading, setAssetLoading] = useState(false);
   const [assetError, setAssetError] = useState<string | null>(null);
 
+  const searchGenerationRef = useRef(0);
+  const loadMoreRequestRef = useRef(0);
+  const assetRequestRef = useRef(0);
+
   useEffect(() => {
     let cancelled = false;
+    const generation = ++searchGenerationRef.current;
+    // Any previous page-2 request belongs to an older filter generation.
+    loadMoreRequestRef.current += 1;
+    setLoadingMore(false);
 
     async function loadFirstPage() {
       setLoading(true);
@@ -97,21 +106,22 @@ export default function LibraryPage({ bootstrap: bootstrapProp = null }: Library
           page: 1,
           per_page: PAGE_SIZE,
         });
-        if (cancelled) {
+        if (cancelled || generation !== searchGenerationRef.current) {
           return;
         }
         setItems(Array.isArray(result.items) ? result.items : []);
         setTotal(typeof result.total === 'number' ? result.total : 0);
         setPage(1);
       } catch (err) {
-        if (cancelled) {
+        if (cancelled || generation !== searchGenerationRef.current) {
           return;
         }
         setItems([]);
         setTotal(0);
+        setPage(1);
         setError(errorMessage(err, 'Could not load the library.'));
       } finally {
-        if (!cancelled) {
+        if (!cancelled && generation === searchGenerationRef.current) {
           setLoading(false);
         }
       }
@@ -121,7 +131,7 @@ export default function LibraryPage({ bootstrap: bootstrapProp = null }: Library
     return () => {
       cancelled = true;
     };
-  }, [activeFilters]);
+  }, [activeFilters, searchReloadKey]);
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -134,50 +144,90 @@ export default function LibraryPage({ bootstrap: bootstrapProp = null }: Library
   }
 
   async function handleLoadMore() {
-    if (loadingMore) {
+    if (loadingMore || loading) {
       return;
     }
+    const generation = searchGenerationRef.current;
+    const requestId = ++loadMoreRequestRef.current;
+    const filtersSnapshot = activeFilters;
+    const nextPage = page + 1;
     setLoadingMore(true);
     try {
-      const nextPage = page + 1;
       const result = await apiCall<LibrarySearchResult>('library.search', {
-        filters: activeFilters,
+        filters: filtersSnapshot,
         page: nextPage,
         per_page: PAGE_SIZE,
       });
+      if (generation !== searchGenerationRef.current || requestId !== loadMoreRequestRef.current) {
+        return;
+      }
       setItems((current) => {
-        const seen = new Set(current.map((item) => item.ref));
+        const filteredCurrent = current;
+        const seen = new Set(filteredCurrent.map((item) => item.ref));
         const additions = (result.items ?? []).filter((item) => !seen.has(item.ref));
-        return [...current, ...additions];
+        return [...filteredCurrent, ...additions];
       });
-      setTotal(typeof result.total === 'number' ? result.total : total);
+      setTotal((current) => (typeof result.total === 'number' ? result.total : current));
       setPage(nextPage);
     } catch (err) {
+      if (generation !== searchGenerationRef.current || requestId !== loadMoreRequestRef.current) {
+        return;
+      }
       setError(errorMessage(err, 'Could not load more assets.'));
     } finally {
-      setLoadingMore(false);
+      if (requestId === loadMoreRequestRef.current) {
+        setLoadingMore(false);
+      }
     }
   }
 
   async function openAsset(ref: number) {
+    const requestId = ++assetRequestRef.current;
     setSelectedRef(ref);
     setSelectedAsset(null);
     setAssetError(null);
     setAssetLoading(true);
     try {
       const asset = await apiCall<AssetDetail>('library.asset', { ref });
+      if (requestId !== assetRequestRef.current || !asset || asset.ref !== ref) {
+        return;
+      }
       setSelectedAsset(asset);
     } catch (err) {
+      if (requestId !== assetRequestRef.current) {
+        return;
+      }
       setAssetError(errorMessage(err, 'Could not load this asset.'));
     } finally {
-      setAssetLoading(false);
+      if (requestId === assetRequestRef.current) {
+        setAssetLoading(false);
+      }
     }
   }
 
   function closeAsset() {
+    assetRequestRef.current += 1;
     setSelectedRef(null);
     setSelectedAsset(null);
     setAssetError(null);
+    setAssetLoading(false);
+  }
+
+  function handleAssetUpdated(updated: AssetDetail) {
+    setSelectedAsset((current) => (current && current.ref === updated.ref ? updated : current));
+    setItems((current) =>
+      current.map((item) =>
+        item.ref === updated.ref
+          ? {
+              ...item,
+              title: updated.title,
+              people: updated.people,
+              actions: updated.actions,
+              can_edit: updated.can_edit,
+            }
+          : item,
+      ),
+    );
   }
 
   const hasMore = items.length < total;
@@ -291,7 +341,11 @@ export default function LibraryPage({ bootstrap: bootstrapProp = null }: Library
       ) : error ? (
         <div className="hmcc-state hmcc-error" role="alert">
           <p>{error}</p>
-          <button type="button" className="hmcc-button" onClick={() => setActiveFilters(toFilters(form))}>
+          <button
+            type="button"
+            className="hmcc-button"
+            onClick={() => setSearchReloadKey((key) => key + 1)}
+          >
             Try again
           </button>
         </div>
@@ -346,7 +400,7 @@ export default function LibraryPage({ bootstrap: bootstrapProp = null }: Library
           loading={assetLoading}
           error={assetError}
           onClose={closeAsset}
-          onUpdated={setSelectedAsset}
+          onUpdated={handleAssetUpdated}
         />
       ) : null}
     </section>

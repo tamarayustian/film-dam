@@ -271,6 +271,7 @@ export default function ReviewPage({
   const [completing, setCompleting] = useState(false);
   const [showUpload, setShowUpload] = useState(false);
   const [overlay, setOverlay] = useState<{ mode: 'compare' | 'preview'; resourceId: number } | null>(null);
+  const [finalizationDialogOpen, setFinalizationDialogOpen] = useState(false);
 
   const scopeToken = scopeTokenFor(selectedEventId, selectedBatchId, activeFilter);
   const scopeTokenRef = useRef<string>(scopeToken);
@@ -279,8 +280,17 @@ export default function ReviewPage({
   selectedEventIdRef.current = selectedEventId;
   const itemsScopeRef = useRef<string | null>(null);
   const batchesRequestRef = useRef(0);
+  const eventsRequestRef = useRef(0);
+  const eventDetailRequestRef = useRef(0);
+  const itemsRequestRef = useRef(0);
   const saveRequestRef = useRef(0);
   const completeRequestRef = useRef(0);
+  const savingIdRef = useRef<number | null>(null);
+  const completingRef = useRef(false);
+
+  function mutationBusy(): boolean {
+    return savingIdRef.current !== null || completingRef.current;
+  }
 
   useEffect(() => {
     setSelectedEventId(eventId ?? null);
@@ -293,7 +303,11 @@ export default function ReviewPage({
     setEventDetail(null);
     setEventDetailError(null);
     setBatches([]);
+    setOverlay(null);
+    setFinalizationDialogOpen(false);
     batchesRequestRef.current += 1;
+    eventDetailRequestRef.current += 1;
+    itemsRequestRef.current += 1;
   }, [eventId, batchId]);
 
   useEffect(() => {
@@ -301,12 +315,13 @@ export default function ReviewPage({
       return;
     }
     let cancelled = false;
+    const requestId = ++eventsRequestRef.current;
     async function loadEvents() {
       setEventsLoading(true);
       setEventsError(null);
       try {
         const result = await apiCall<ReviewEvent[]>('review.events.list', {});
-        if (cancelled) {
+        if (cancelled || requestId !== eventsRequestRef.current) {
           return;
         }
         const list = Array.isArray(result) ? result : [];
@@ -318,13 +333,13 @@ export default function ReviewPage({
           return list.length > 0 ? list[0].id : null;
         });
       } catch (error) {
-        if (cancelled) {
+        if (cancelled || requestId !== eventsRequestRef.current) {
           return;
         }
         setEvents([]);
         setEventsError(errorMessage(error, 'Could not load events.'));
       } finally {
-        if (!cancelled) {
+        if (!cancelled && requestId === eventsRequestRef.current) {
           setEventsLoading(false);
         }
       }
@@ -361,16 +376,23 @@ export default function ReviewPage({
       return;
     }
     let cancelled = false;
+    const targetEventId = selectedEventId;
+    const detailRequestId = ++eventDetailRequestRef.current;
+    const batchesRequestId = ++batchesRequestRef.current;
     setEventDetailLoading(true);
     setEventDetailError(null);
-    setEventDetail(null);
+    setEventDetail((current) => (current && current.id === targetEventId ? current : null));
     setBatches([]);
     async function loadEventDetail() {
       const [detailResult, batchesResult] = await Promise.allSettled([
-        apiCall<ReviewEvent>('review.events.get', { event_id: selectedEventId }),
-        apiCall<BatchSummary[]>('review.batches.list', { event_id: selectedEventId }),
+        apiCall<ReviewEvent>('review.events.get', { event_id: targetEventId }),
+        apiCall<BatchSummary[]>('review.batches.list', { event_id: targetEventId }),
       ]);
-      if (cancelled) {
+      if (
+        cancelled ||
+        selectedEventIdRef.current !== targetEventId ||
+        detailRequestId !== eventDetailRequestRef.current
+      ) {
         return;
       }
       if (detailResult.status === 'fulfilled') {
@@ -382,7 +404,7 @@ export default function ReviewPage({
       } else if (detailResult.status === 'fulfilled' && Array.isArray(detailResult.value.batches)) {
         loadedBatches = detailResult.value.batches;
       }
-      if (loadedBatches) {
+      if (loadedBatches && batchesRequestId === batchesRequestRef.current) {
         setBatches(loadedBatches);
       }
       const errors: string[] = [];
@@ -407,6 +429,7 @@ export default function ReviewPage({
 
   useEffect(() => {
     if (!reviewAllowed || selectedEventId == null) {
+      itemsRequestRef.current += 1;
       itemsScopeRef.current = null;
       setItems([]);
       setCounts(emptyCounts());
@@ -420,7 +443,14 @@ export default function ReviewPage({
     const currentScopeKey = scopeTokenFor(selectedEventId, selectedBatchId, activeFilter);
     const fullLoad = itemsScopeRef.current !== currentScopeKey || itemsError !== null;
     itemsScopeRef.current = currentScopeKey;
+    if (!fullLoad && mutationBusy()) {
+      // Never start a background refresh while a decision/complete mutation is
+      // in flight: its response could be older than the mutation's result.
+      return;
+    }
     let cancelled = false;
+    const requestId = ++itemsRequestRef.current;
+    const requestScope = currentScopeKey;
     const payload = buildItemsPayload(selectedEventId, selectedBatchId, activeFilter);
     async function loadItems() {
       if (fullLoad) {
@@ -434,12 +464,20 @@ export default function ReviewPage({
       }
       try {
         const result = await apiCall<ReviewListResult>('review.items.list', payload);
-        if (cancelled) {
+        if (
+          cancelled ||
+          requestId !== itemsRequestRef.current ||
+          scopeTokenRef.current !== requestScope
+        ) {
           return;
         }
         applyItemsResult(result);
       } catch (error) {
-        if (cancelled) {
+        if (
+          cancelled ||
+          requestId !== itemsRequestRef.current ||
+          scopeTokenRef.current !== requestScope
+        ) {
           return;
         }
         if (fullLoad) {
@@ -451,7 +489,7 @@ export default function ReviewPage({
           setBackgroundError(errorMessage(error, 'Could not refresh review items.'));
         }
       } finally {
-        if (!cancelled) {
+        if (requestId === itemsRequestRef.current) {
           if (fullLoad) {
             setItemsLoading(false);
           } else {
@@ -515,14 +553,25 @@ export default function ReviewPage({
     }
     let cancelled = false;
     const timer = window.setInterval(() => {
-      apiCall<BatchSummary[]>('review.batches.list', { event_id: selectedEventId })
+      if (cancelled || mutationBusy()) {
+        return;
+      }
+      const targetEventId = selectedEventId;
+      const requestId = ++batchesRequestRef.current;
+      apiCall<BatchSummary[]>('review.batches.list', { event_id: targetEventId })
         .then((list) => {
-          if (!cancelled && Array.isArray(list)) {
+          if (
+            !cancelled &&
+            !mutationBusy() &&
+            requestId === batchesRequestRef.current &&
+            selectedEventIdRef.current === targetEventId &&
+            Array.isArray(list)
+          ) {
             setBatches(list);
           }
         })
         .catch(() => undefined);
-      if (!cancelled) {
+      if (!cancelled && !mutationBusy()) {
         setItemsReloadKey((key) => key + 1);
       }
     }, 5000);
@@ -584,12 +633,6 @@ export default function ReviewPage({
         (event.status === 'collecting' || event.status === 'reviewing') && !event.cards_closed_at,
     );
   }, [events, selectedEvent, selectedEventId]);
-
-  useEffect(() => {
-    if (!uploadAllowed && showUpload) {
-      setShowUpload(false);
-    }
-  }, [uploadAllowed, showUpload]);
 
   let completeDisabledReason = 'Complete review';
   if (completing) {
@@ -658,6 +701,8 @@ export default function ReviewPage({
 
   function handleSelectEvent(nextEventId: number | null): void {
     batchesRequestRef.current += 1;
+    eventDetailRequestRef.current += 1;
+    itemsRequestRef.current += 1;
     setSelectedEventId(nextEventId);
     setSelectedBatchId(null);
     setSelectedResourceId(null);
@@ -671,21 +716,29 @@ export default function ReviewPage({
     setBatches([]);
     setBackgroundError(null);
     setRefreshing(false);
+    setOverlay(null);
+    setFinalizationDialogOpen(false);
   }
 
   function handleSelectBatch(nextBatchId: number | null): void {
+    itemsRequestRef.current += 1;
     setSelectedBatchId(nextBatchId);
     setSelectedResourceId(null);
     setActiveFilter('all');
     setNotice(null);
     setScopeCanDecide(null);
     setBackgroundError(null);
+    setRefreshing(false);
+    setOverlay(null);
   }
 
   function handleFilterChange(nextFilter: ReviewFilterId): void {
+    itemsRequestRef.current += 1;
     setActiveFilter(nextFilter);
     setSelectedResourceId(null);
     setBackgroundError(null);
+    setRefreshing(false);
+    setOverlay(null);
   }
 
   function handleUploadClose(): void {
@@ -699,17 +752,38 @@ export default function ReviewPage({
     setItemsReloadKey((key) => key + 1);
   }
 
+  function reloadCurrentScopeAfterMutation(): void {
+    // A successful mutation completed after the user switched event/batch/filter.
+    // Drop any in-flight list response for the new scope and reload it so the
+    // committed server state is reflected.
+    itemsRequestRef.current += 1;
+    itemsScopeRef.current = null;
+    setRefreshing(false);
+    setItemsReloadKey((key) => key + 1);
+    void refreshBatches({ silent: true });
+  }
+
   async function reloadAfterConflict(
     requestScope: string,
     reloadPayload: Record<string, unknown>,
     rollback: () => void,
   ): Promise<void> {
+    itemsRequestRef.current += 1;
+    const requestId = itemsRequestRef.current;
+    const conflictScope = scopeTokenRef.current;
     try {
       const result = await apiCall<ReviewListResult>('review.items.list', reloadPayload);
-      if (scopeTokenRef.current !== requestScope) {
+      if (scopeTokenRef.current !== requestScope || scopeTokenRef.current !== conflictScope) {
+        if (scopeTokenRef.current !== requestScope) {
+          reloadCurrentScopeAfterMutation();
+        }
+        return;
+      }
+      if (requestId !== itemsRequestRef.current) {
         return;
       }
       applyItemsResult(result);
+      setRefreshing(false);
       setNotice({
         kind: 'conflict',
         message:
@@ -717,6 +791,10 @@ export default function ReviewPage({
       });
     } catch (reloadError) {
       if (scopeTokenRef.current !== requestScope) {
+        reloadCurrentScopeAfterMutation();
+        return;
+      }
+      if (requestId !== itemsRequestRef.current) {
         return;
       }
       rollback();
@@ -747,6 +825,11 @@ export default function ReviewPage({
       );
       setCounts((current) => adjustCounts(current, optimistic, previous));
     };
+    savingIdRef.current = item.resource_id;
+    // Invalidate any in-flight background/polling list response so it cannot
+    // overwrite the optimistic state below.
+    itemsRequestRef.current += 1;
+    setRefreshing(false);
     setSelectedResourceId(item.resource_id);
     setSavingId(item.resource_id);
     setNotice(null);
@@ -771,6 +854,7 @@ export default function ReviewPage({
     try {
       const returned = await apiCall<ReviewItem>('review.items.decide', payload);
       if (scopeTokenRef.current !== requestScope) {
+        reloadCurrentScopeAfterMutation();
         return;
       }
       if (returned && typeof returned === 'object') {
@@ -809,6 +893,7 @@ export default function ReviewPage({
       }
     } finally {
       if (saveRequestRef.current === saveRequest) {
+        savingIdRef.current = null;
         setSavingId(null);
       }
     }
@@ -833,6 +918,9 @@ export default function ReviewPage({
       );
       setCounts((current) => adjustCounts(current, optimistic, previous));
     };
+    savingIdRef.current = item.resource_id;
+    itemsRequestRef.current += 1;
+    setRefreshing(false);
     setSelectedResourceId(item.resource_id);
     setSavingId(item.resource_id);
     setNotice(null);
@@ -853,6 +941,7 @@ export default function ReviewPage({
         expected_updated_at: item.updated_at,
       });
       if (scopeTokenRef.current !== requestScope) {
+        reloadCurrentScopeAfterMutation();
         return;
       }
       if (returned && typeof returned === 'object') {
@@ -890,6 +979,7 @@ export default function ReviewPage({
       }
     } finally {
       if (saveRequestRef.current === saveRequest) {
+        savingIdRef.current = null;
         setSavingId(null);
       }
     }
@@ -903,17 +993,39 @@ export default function ReviewPage({
     const requestBatchId = selectedBatchId;
     const requestEventId = selectedEventId;
     const request = ++completeRequestRef.current;
+    const previousBatch = selectedBatch
+      ? batches.find((batch) => batch.id === requestBatchId) ?? null
+      : null;
+    completingRef.current = true;
+    itemsRequestRef.current += 1;
+    batchesRequestRef.current += 1;
+    setRefreshing(false);
     setCompleting(true);
+    if (previousBatch) {
+      setBatches((current) =>
+        mergeBatch(current, { ...previousBatch, status: 'reviewed' }),
+      );
+      setItems((current) =>
+        current.map((item) =>
+          item.batch_id === requestBatchId ? { ...item, can_decide: false } : item,
+        ),
+      );
+      setScopeCanDecide(false);
+    }
     setNotice(null);
     try {
       const completed = await apiCall<BatchSummary>('review.batches.complete', {
         batch_id: requestBatchId,
       });
       if (scopeTokenRef.current !== requestScope) {
+        reloadCurrentScopeAfterMutation();
         return;
       }
       if (completed && typeof completed === 'object') {
         setBatches((current) => mergeBatch(current, completed));
+      } else if (previousBatch) {
+        setBatches((current) => mergeBatch(current, previousBatch));
+        void refreshBatches({ eventId: requestEventId ?? undefined });
       } else {
         void refreshBatches({ eventId: requestEventId ?? undefined });
       }
@@ -925,12 +1037,17 @@ export default function ReviewPage({
       setScopeCanDecide(false);
       const label =
         (completed && typeof completed.card_label === 'string' && completed.card_label) ||
-        selectedBatch?.card_label ||
+        previousBatch?.card_label ||
         'this batch';
       setNotice({ kind: 'success', message: `Review completed for ${label}.` });
     } catch (error) {
       if (scopeTokenRef.current !== requestScope) {
+        reloadCurrentScopeAfterMutation();
         return;
+      }
+      if (previousBatch) {
+        setBatches((current) => mergeBatch(current, previousBatch));
+        setItemsReloadKey((key) => key + 1);
       }
       if (isConflictError(error)) {
         setNotice({
@@ -947,6 +1064,7 @@ export default function ReviewPage({
       }
     } finally {
       if (completeRequestRef.current === request) {
+        completingRef.current = false;
         setCompleting(false);
       }
     }
@@ -955,7 +1073,13 @@ export default function ReviewPage({
   useReviewKeyboard<ReviewItem>({
     items: visibleItems,
     selectedIndex: effectiveIndex,
-    enabled: reviewAllowed && overlay === null && !showUpload && !completing && !itemsLoading,
+    enabled:
+      reviewAllowed &&
+      overlay === null &&
+      !showUpload &&
+      !finalizationDialogOpen &&
+      !completing &&
+      !itemsLoading,
     onSelectIndex: (index) => {
       const item = visibleItems[index];
       if (item) {
@@ -1071,8 +1195,10 @@ export default function ReviewPage({
 
       {selectedEvent ? (
         <EventFinalizationActions
+          key={selectedEvent.id}
           event={selectedEvent}
           bootstrap={bootstrap}
+          onDialogOpenChange={setFinalizationDialogOpen}
           onChanged={() => {
             setEventsReloadKey((key) => key + 1);
             setEventDetailReloadKey((key) => key + 1);
@@ -1272,7 +1398,7 @@ export default function ReviewPage({
         </div>
       </div>
 
-      {showUpload && uploadAllowed ? (
+      {showUpload ? (
         <UploadCardModal
           events={
             uploadEvents.length > 0

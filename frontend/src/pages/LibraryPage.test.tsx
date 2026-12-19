@@ -1,7 +1,13 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { apiCall } from '../lib/api';
-import type { AssetDetail, BootstrapData, LibraryItem, LibrarySearchResult } from '../lib/types';
+import type {
+  AssetDetail,
+  BootstrapData,
+  FaceObservationSummary,
+  LibraryItem,
+  LibrarySearchResult,
+} from '../lib/types';
 import LibraryPage from './LibraryPage';
 
 vi.mock('../lib/api', async (importOriginal) => {
@@ -166,7 +172,11 @@ describe('LibraryPage', () => {
         patch: expect.objectContaining({ title: 'Renamed Photo' }),
       });
     });
-    expect(await screen.findByText('Renamed Photo')).toBeInTheDocument();
+    const grid = screen.getByRole('list', { name: /media results/i });
+    await waitFor(() => {
+      expect(within(grid).getByText('Renamed Photo')).toBeInTheDocument();
+    });
+    expect(screen.getByRole('heading', { name: 'Renamed Photo' })).toBeInTheDocument();
   });
 
   it('sends the search query through library.search filters', async () => {
@@ -193,5 +203,205 @@ describe('LibraryPage', () => {
         }),
       );
     });
+  });
+
+  it('renders confirmed, pending and video face evidence without exposing pending names', async () => {
+    const faces: FaceObservationSummary[] = [
+      {
+        id: 201,
+        resource_id: 101,
+        source: 'resource_face',
+        source_ref: null,
+        frame_time_seconds: null,
+        bbox: [1, 2, 3, 4],
+        det_score: 0.99,
+        crop_url: '/plugins/hmcc_workspace/pages/face_crop.php?observation_id=201',
+        cluster_id: 10,
+        cluster_status: 'confirmed',
+        status: 'confirmed',
+        pending_suggestion: false,
+        person_id: 5,
+        person_name: 'Alice Wong',
+      },
+      {
+        id: 202,
+        resource_id: 101,
+        source: 'video_frame',
+        source_ref: 3,
+        frame_time_seconds: 12.34,
+        bbox: [5, 6, 7, 8],
+        det_score: 0.91,
+        crop_url: '/plugins/hmcc_workspace/pages/face_crop.php?observation_id=202',
+        cluster_id: 11,
+        cluster_status: 'candidate',
+        status: 'candidate',
+        pending_suggestion: true,
+        person_id: null,
+        // Defensive: even if a pending name somehow appears it must never render.
+        person_name: 'Should Not Appear',
+      },
+    ];
+    let assetCalls = 0;
+    mockedApiCall.mockImplementation(async (action) => {
+      if (action === 'library.search') {
+        return makeResult([makeItem()]);
+      }
+      if (action === 'library.asset') {
+        assetCalls += 1;
+        return makeAsset({ face_observations: faces });
+      }
+      throw new Error(`unexpected ${action}`);
+    });
+
+    render(<LibraryPage bootstrap={bootstrap} />);
+    fireEvent.click(await screen.findByRole('button', { name: /demo photo/i }));
+
+    expect(await screen.findByText(/2 faces detected/i)).toBeInTheDocument();
+    expect(screen.getByText('Alice Wong')).toBeInTheDocument();
+    expect(screen.getByText('Unnamed suggestion')).toBeInTheDocument();
+    expect(screen.queryByText('Should Not Appear')).not.toBeInTheDocument();
+    expect(screen.getByText(/video frame at 12\.34s/i)).toBeInTheDocument();
+    expect(screen.getByText(/bounding box: 5, 6, 7, 8/i)).toBeInTheDocument();
+    expect(screen.getByText(/resource_face/i)).toBeInTheDocument();
+    const confirmedImg = screen.getByAltText(/face of alice wong on demo photo/i);
+    expect(confirmedImg).toHaveAttribute(
+      'src',
+      '/plugins/hmcc_workspace/pages/face_crop.php?observation_id=201',
+    );
+    const pendingImg = screen.getByAltText(/unnamed face suggestion on demo photo/i);
+    expect(pendingImg).toHaveAttribute(
+      'src',
+      '/plugins/hmcc_workspace/pages/face_crop.php?observation_id=202',
+    );
+    expect(assetCalls).toBe(1);
+  });
+
+  it('shows an empty face state when the asset has no face observations', async () => {
+    mockedApiCall.mockImplementation(async (action) => {
+      if (action === 'library.search') {
+        return makeResult([makeItem()]);
+      }
+      if (action === 'library.asset') {
+        return makeAsset({ face_observations: [] });
+      }
+      throw new Error(`unexpected ${action}`);
+    });
+    render(<LibraryPage bootstrap={bootstrap} />);
+    fireEvent.click(await screen.findByRole('button', { name: /demo photo/i }));
+    expect(await screen.findByText(/no faces detected for this asset/i)).toBeInTheDocument();
+  });
+
+  it('ignores a stale asset response after selecting another asset', async () => {
+    let resolveFirst!: (asset: AssetDetail) => void;
+    const firstPromise = new Promise<AssetDetail>((resolve) => {
+      resolveFirst = resolve;
+    });
+    mockedApiCall.mockImplementation(async (action, input) => {
+      if (action === 'library.search') {
+        return makeResult([
+          makeItem({ ref: 101, title: 'First Asset' }),
+          makeItem({ ref: 102, title: 'Second Asset' }),
+        ]);
+      }
+      if (action === 'library.asset') {
+        const ref = (input as { ref: number }).ref;
+        if (ref === 101) {
+          return firstPromise;
+        }
+        return makeAsset({ ref: 102, title: 'Second Asset', description: 'Second panel description' });
+      }
+      throw new Error(`unexpected ${action}`);
+    });
+
+    render(<LibraryPage bootstrap={bootstrap} />);
+    fireEvent.click(await screen.findByRole('button', { name: /open first asset/i }));
+    fireEvent.click(screen.getByRole('button', { name: /open second asset/i }));
+
+    expect(await screen.findByText('Second panel description')).toBeInTheDocument();
+    await act(async () => {
+      resolveFirst(
+        makeAsset({ ref: 101, title: 'First Asset', description: 'Stale first panel description' }),
+      );
+      await firstPromise;
+    });
+    expect(screen.queryByText('Stale first panel description')).not.toBeInTheDocument();
+    expect(screen.getByText('Second panel description')).toBeInTheDocument();
+  });
+
+  it('ignores a stale load-more response after filters change', async () => {
+    let resolveLoadMore!: (result: LibrarySearchResult) => void;
+    const loadMorePromise = new Promise<LibrarySearchResult>((resolve) => {
+      resolveLoadMore = resolve;
+    });
+    mockedApiCall.mockImplementation(async (action, input) => {
+      if (action !== 'library.search') {
+        throw new Error(`unexpected ${action}`);
+      }
+      const payload = input as { filters?: { q?: string }; page?: number };
+      if (payload.filters?.q === 'Fresh') {
+        return makeResult([makeItem({ ref: 201, title: 'Fresh Asset' })]);
+      }
+      if (payload.page === 2) {
+        return loadMorePromise;
+      }
+      return makeResult([makeItem({ ref: 101, title: 'Initial Asset' })], 2);
+    });
+
+    render(<LibraryPage bootstrap={bootstrap} />);
+    expect(await screen.findByText('Initial Asset')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /load more/i }));
+
+    fireEvent.change(screen.getByPlaceholderText(/search library/i), {
+      target: { value: 'Fresh' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /^search$/i }));
+    expect(await screen.findByText('Fresh Asset')).toBeInTheDocument();
+
+    await act(async () => {
+      resolveLoadMore(makeResult([makeItem({ ref: 102, title: 'Stale Page Two' })], 3));
+      await loadMorePromise;
+    });
+    expect(screen.queryByText('Stale Page Two')).not.toBeInTheDocument();
+    expect(screen.getByText('Fresh Asset')).toBeInTheDocument();
+  });
+
+  it('retries the last submitted filters rather than unsubmitted form edits', async () => {
+    let searchCalls = 0;
+    mockedApiCall.mockImplementation(async (action, input) => {
+      if (action !== 'library.search') {
+        throw new Error(`unexpected ${action}`);
+      }
+      searchCalls += 1;
+      const payload = input as { filters?: { q?: string } };
+      if (searchCalls === 1) {
+        return makeResult([]);
+      }
+      if (searchCalls === 2) {
+        throw new Error('Search failed');
+      }
+      if (payload.filters?.q === 'Submitted') {
+        return makeResult([makeItem({ ref: 301, title: 'Recovered Submitted Asset' })]);
+      }
+      return makeResult([]);
+    });
+
+    render(<LibraryPage bootstrap={bootstrap} />);
+    await screen.findByText(/no media matches/i);
+
+    fireEvent.change(screen.getByPlaceholderText(/search library/i), {
+      target: { value: 'Submitted' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /^search$/i }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/search failed/i);
+
+    fireEvent.change(screen.getByPlaceholderText(/search library/i), {
+      target: { value: 'Unsubmitted draft' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /try again/i }));
+
+    expect(await screen.findByText('Recovered Submitted Asset')).toBeInTheDocument();
+    const lastSearch = mockedApiCall.mock.calls[mockedApiCall.mock.calls.length - 1];
+    expect(lastSearch[0]).toBe('library.search');
+    expect((lastSearch[1] as { filters: { q?: string } }).filters.q).toBe('Submitted');
   });
 });
