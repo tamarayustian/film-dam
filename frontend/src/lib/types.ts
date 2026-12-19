@@ -118,3 +118,98 @@ export interface UploadedItem {
   updated_at: string;
   deduplicated?: boolean;
 }
+
+export type ReviewDecision = 'pending' | 'keep' | 'reject';
+
+export type ReviewReason = 'blurry' | 'duplicate' | 'subject unclear' | 'technical' | 'other';
+
+export interface ReviewPeer {
+  id: number;
+  item_id?: number;
+  resource_id: number;
+  batch_id?: number;
+  card_label: string;
+  original_filename?: string;
+  captured_at: string | null;
+  review_state: ReviewDecision | string;
+  deferred: boolean | number;
+  can_decide: boolean;
+  title: string;
+  thumb_url: string;
+  preview_url: string;
+  media_type: string;
+  flags: string[];
+}
+
+export interface ReviewItem {
+  id: number;
+  resource_id: number;
+  event_id: number;
+  batch_id: number;
+  original_filename: string;
+  captured_at: string | null;
+  analysis_state: string;
+  analysis_error?: string | null;
+  flags: string[];
+  metrics?: Record<string, unknown> | null;
+  video?: Record<string, unknown> | null;
+  time?: Record<string, unknown> | null;
+  review_state: ReviewDecision;
+  deferred: boolean | number;
+  decided_by: number | null;
+  decided_at: string | null;
+  decision_note: string | null;
+  updated_at: string;
+  card_label: string;
+  can_decide: boolean;
+  title: string;
+  thumb_url: string;
+  preview_url: string;
+  media_type: string;
+  duplicate_group_id: number | null;
+  duplicate_group_size: number;
+  duplicate_similarity: number | null;
+  duplicate_peers: ReviewPeer[];
+  resource_exists?: boolean;
+  file_size?: number;
+  file_sha256?: string;
+  mime?: string;
+}
+
+export interface ReviewCounts {
+  total: number;
+  pending: number;
+  keep: number;
+  reject: number;
+  deferred: number;
+  flagged: number;
+  missing_time: number;
+  video_issues: number;
+  analysis_pending: number;
+  analysis_ready: number;
+  analysis_failed: number;
+  duplicate_items: number;
+  blocking: number;
+  resolved: number;
+}
+
+export interface ReviewProgress {
+  total: number;
+  resolved: number;
+  remaining: number;
+  percent: number;
+}
+
+export interface ReviewListResult {
+  event_id: number;
+  event_status: string;
+  event?: ReviewEvent | null;
+  batch_id?: number | null;
+  batch?: BatchSummary | null;
+  items: ReviewItem[];
+  counts: ReviewCounts;
+  progress: ReviewProgress;
+  filtered_total: number;
+}
+
+export type ReviewListResponse = ReviewListResult;

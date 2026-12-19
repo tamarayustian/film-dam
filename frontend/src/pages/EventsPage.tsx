@@ -193,6 +193,14 @@ export default function EventsPage({ bootstrap: bootstrapProp = null }: EventsPa
                 </p>
               </div>
               <div className="hmcc-event-actions">
+                <a
+                  className="hmcc-button hmcc-button-primary"
+                  href={`#review/event/${ev.id}`}
+                >
+                  {ev.item_count > 0 || ev.keep_count + ev.reject_count > 0
+                    ? 'Continue review'
+                    : 'Review event'}
+                </a>
                 <button
                   type="button"
                   className="hmcc-button"

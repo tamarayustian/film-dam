@@ -1,7 +1,20 @@
-import { describe, it, expect } from 'vitest';
-import { render, screen } from '@testing-library/react';
-import App, { buildNavItems } from './App';
+import { afterEach, describe, it, expect, vi } from 'vitest';
+import { cleanup, render, screen } from '@testing-library/react';
+import App, { buildNavItems, parseHashRoute } from './App';
 import type { BootstrapCapabilities, BootstrapData } from './lib/api';
+
+vi.mock('./pages/ReviewPage', () => ({
+  default: ({ eventId, batchId }: { eventId?: number; batchId?: number }) => (
+    <div data-testid="review-page-stub">
+      Review {eventId ?? 'none'} {batchId ?? 'no-batch'}
+    </div>
+  ),
+}));
+
+afterEach(() => {
+  cleanup();
+  window.location.hash = '';
+});
 
 function bootstrapWith(capabilities: BootstrapCapabilities): BootstrapData {
   return {
@@ -36,6 +49,30 @@ describe('App shell', () => {
     expect(screen.getByText('Review')).toBeInTheDocument();
     expect(screen.getByText('People')).toBeInTheDocument();
     expect(screen.getByText('Actions')).toBeInTheDocument();
+  });
+
+  it('routes #review/event/<id> to the Review workspace', () => {
+    expect(parseHashRoute('#review/event/7')).toEqual({ page: 'review', eventId: 7 });
+    expect(parseHashRoute('#review/event/7/batch/55')).toEqual({
+      page: 'review',
+      eventId: 7,
+      batchId: 55,
+    });
+    expect(parseHashRoute('#review')).toEqual({ page: 'review' });
+    expect(parseHashRoute('#nonsense')).toEqual({ page: 'library' });
+
+    window.location.hash = '#review/event/7/batch/55';
+    render(
+      <App
+        bootstrap={bootstrapWith({
+          library: true,
+          review: true,
+          people: false,
+          actions: false,
+        })}
+      />,
+    );
+    expect(screen.getByTestId('review-page-stub')).toHaveTextContent('Review 7 55');
   });
 
   it('hides Review for a viewer without hmcc_review', () => {

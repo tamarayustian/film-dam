@@ -142,6 +142,32 @@ describe('EventsPage', () => {
     expect(within(dialog).getByLabelText(/clock offset/i)).toBeInTheDocument();
   });
 
+  it('links events to the review workspace', async () => {
+    mockedApiCall.mockImplementation(async (action) => {
+      if (action === 'review.events.list') {
+        return [
+          makeEvent(),
+          makeEvent({
+            id: 2,
+            display_name: 'New Event',
+            item_count: 0,
+            pending_count: 0,
+            keep_count: 0,
+            reject_count: 0,
+          }),
+        ];
+      }
+      throw new Error(`unexpected action ${action}`);
+    });
+
+    render(<EventsPage bootstrap={bootstrap} />);
+
+    const continueLink = await screen.findByRole('link', { name: /continue review/i });
+    expect(continueLink).toHaveAttribute('href', '#review/event/1');
+    const newLink = screen.getByRole('link', { name: /review event/i });
+    expect(newLink).toHaveAttribute('href', '#review/event/2');
+  });
+
   it('shows a load error with a retry action', async () => {
     mockedApiCall.mockRejectedValueOnce(new Error('Server unavailable'));
     mockedApiCall.mockResolvedValueOnce([makeEvent({ display_name: 'Recovered Event' })]);

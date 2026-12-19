@@ -2,10 +2,19 @@ import { useEffect, useMemo, useState } from 'react';
 import type { BootstrapCapabilities, BootstrapData } from './lib/api';
 import LibraryPage from './pages/LibraryPage';
 import EventsPage from './pages/EventsPage';
+import ReviewPage from './pages/ReviewPage';
 
 export interface NavItem {
   id: string;
   label: string;
+}
+
+export type AppPage = 'library' | 'review' | 'people' | 'actions';
+
+export interface AppRoute {
+  page: AppPage;
+  eventId?: number;
+  batchId?: number;
 }
 
 export function buildNavItems(capabilities: BootstrapCapabilities): NavItem[] {
@@ -22,15 +31,55 @@ export function buildNavItems(capabilities: BootstrapCapabilities): NavItem[] {
   return items;
 }
 
-function routeFromHash(): string {
+function parsePositiveInt(value: string | null | undefined): number | undefined {
+  if (!value || !/^\d+$/.test(value)) {
+    return undefined;
+  }
+  const parsed = Number(value);
+  return parsed > 0 ? parsed : undefined;
+}
+
+export function parseHashRoute(hash: string): AppRoute {
+  const cleaned = hash.replace(/^#/, '').replace(/^\/+/, '');
+  const [pathPart, queryPart] = cleaned.split('?');
+  const parts = pathPart.split('/').filter(Boolean);
+  const page = parts[0];
+  if (page === 'review') {
+    const params = new URLSearchParams(queryPart ?? '');
+    let eventId: number | undefined;
+    let batchId: number | undefined;
+    if (parts[1] === 'event') {
+      eventId = parsePositiveInt(parts[2]);
+    }
+    if (parts[3] === 'batch') {
+      batchId = parsePositiveInt(parts[4]);
+    }
+    if (eventId === undefined) {
+      eventId = parsePositiveInt(params.get('event'));
+    }
+    if (batchId === undefined) {
+      batchId = parsePositiveInt(params.get('batch'));
+    }
+    const route: AppRoute = { page: 'review' };
+    if (eventId !== undefined) {
+      route.eventId = eventId;
+    }
+    if (batchId !== undefined) {
+      route.batchId = batchId;
+    }
+    return route;
+  }
+  if (page === 'library' || page === 'people' || page === 'actions') {
+    return { page };
+  }
+  return { page: 'library' };
+}
+
+function routeFromHash(): AppRoute {
   if (typeof window === 'undefined') {
-    return 'library';
+    return { page: 'library' };
   }
-  const hash = window.location.hash.replace(/^#/, '');
-  if (hash === 'library' || hash === 'review' || hash === 'people' || hash === 'actions') {
-    return hash;
-  }
-  return 'library';
+  return parseHashRoute(window.location.hash);
 }
 
 interface AppProps {
@@ -46,7 +95,7 @@ export default function App({ bootstrap = null }: AppProps) {
   };
   const navItems = useMemo(() => buildNavItems(capabilities), [capabilities]);
   const user = bootstrap?.user;
-  const [route, setRoute] = useState<string>(() => routeFromHash());
+  const [route, setRoute] = useState<AppRoute>(() => routeFromHash());
 
   useEffect(() => {
     function onHashChange() {
@@ -68,7 +117,7 @@ export default function App({ bootstrap = null }: AppProps) {
         {navItems.map((item) => (
           <a
             key={item.id}
-            className={`hmcc-nav-item${route === item.id ? ' hmcc-nav-item-active' : ''}`}
+            className={`hmcc-nav-item${route.page === item.id ? ' hmcc-nav-item-active' : ''}`}
             href={`#${item.id}`}
           >
             {item.label}
@@ -76,10 +125,18 @@ export default function App({ bootstrap = null }: AppProps) {
         ))}
       </nav>
       <main className="hmcc-main">
-        {route === 'library' && capabilities.library ? (
+        {route.page === 'library' && capabilities.library ? (
           <LibraryPage bootstrap={bootstrap} />
-        ) : route === 'review' && capabilities.review ? (
-          <EventsPage bootstrap={bootstrap} />
+        ) : route.page === 'review' && capabilities.review ? (
+          route.eventId !== undefined ? (
+            <ReviewPage
+              bootstrap={bootstrap}
+              eventId={route.eventId}
+              batchId={route.batchId ?? null}
+            />
+          ) : (
+            <EventsPage bootstrap={bootstrap} />
+          )
         ) : (
           <p className="hmcc-placeholder">Select a workspace.</p>
         )}
