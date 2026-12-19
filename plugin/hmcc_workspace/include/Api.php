@@ -17,6 +17,7 @@ require_once __DIR__ . '/Library.php';
 require_once __DIR__ . '/Review/Setup.php';
 require_once __DIR__ . '/Review/Events.php';
 require_once __DIR__ . '/Review/Uploader.php';
+require_once __DIR__ . '/Review/ReviewService.php';
 
 class ApiException extends \RuntimeException
 {
@@ -76,7 +77,11 @@ class Api
                 if (!Auth::isAuthenticated()) {
                     self::error('unauthenticated', 'Authentication required', 401);
                 }
-                if (!Auth::verifyCsrf($input['csrf_token'] ?? null)) {
+                $csrfToken = $input['csrf_token'] ?? null;
+                if ($csrfToken === null && isset($input['input']) && is_array($input['input'])) {
+                    $csrfToken = $input['input']['csrf_token'] ?? null;
+                }
+                if (!Auth::verifyCsrf($csrfToken)) {
                     self::error('forbidden', 'Invalid or missing CSRF token', 403);
                 }
             }
@@ -142,6 +147,10 @@ class Api
         self::register('review.batches.list', array(self::class, 'reviewBatchesList'));
         self::register('review.batches.upload', array(self::class, 'reviewBatchesUpload'), true);
         self::register('review.batches.close', array(self::class, 'reviewBatchesClose'), true);
+        self::register('review.items.list', array(self::class, 'reviewItemsList'));
+        self::register('review.items.decide', array(self::class, 'reviewItemsDecide'), true);
+        self::register('review.items.defer', array(self::class, 'reviewItemsDefer'), true);
+        self::register('review.batches.complete', array(self::class, 'reviewBatchesComplete'), true);
     }
 
     /**
@@ -358,6 +367,153 @@ class Api
         self::requireAuthenticated();
         $batchId = self::requirePositiveInt($input, 'batch_id');
         return \Hmcc\Review\Uploader::closeBatch($batchId, self::currentUserId());
+    }
+
+    /**
+     * Accept either a nested `input` object or flat top-level fields; top-level
+     * keys win (so csrf_token is never lost).
+     */
+    private static function reviewPayload(array $input): array
+    {
+        $payload = array();
+        if (isset($input['input']) && is_array($input['input'])) {
+            $payload = $input['input'];
+        }
+        foreach ($input as $key => $value) {
+            if ($key === 'input') {
+                continue;
+            }
+            $payload[$key] = $value;
+        }
+        return $payload;
+    }
+
+    private static function reviewOptions(array $payload): array
+    {
+        $allowed = array('expected_updated_at', 'expected_review_state', 'expected_deferred');
+        $options = array();
+        if (isset($payload['options']) && is_array($payload['options'])) {
+            foreach ($allowed as $key) {
+                if (array_key_exists($key, $payload['options'])) {
+                    $options[$key] = $payload['options'][$key];
+                }
+            }
+        }
+        foreach ($allowed as $key) {
+            if (array_key_exists($key, $payload)) {
+                $options[$key] = $payload[$key];
+            }
+        }
+        return $options;
+    }
+
+    private static function parseBooleanInput($value): ?bool
+    {
+        if (is_bool($value)) {
+            return $value;
+        }
+        if (is_int($value) || is_float($value)) {
+            if ((float) $value === 1.0) {
+                return true;
+            }
+            if ((float) $value === 0.0) {
+                return false;
+            }
+            return null;
+        }
+        if (is_string($value)) {
+            $normalized = strtolower(trim($value));
+            if (in_array($normalized, array('1', 'true', 'yes', 'on'), true)) {
+                return true;
+            }
+            if (in_array($normalized, array('0', 'false', 'no', 'off'), true)) {
+                return false;
+            }
+        }
+        return null;
+    }
+
+    private static function reviewItemsList(array $input): array
+    {
+        self::requireAuthenticated();
+        $payload = self::reviewPayload($input);
+        $eventId = self::requirePositiveInt($payload, 'event_id');
+        $batchId = null;
+        if (array_key_exists('batch_id', $payload) && $payload['batch_id'] !== null && $payload['batch_id'] !== '') {
+            $batchId = self::requirePositiveInt($payload, 'batch_id');
+        }
+        $filters = isset($payload['filters']) && is_array($payload['filters'])
+            ? $payload['filters']
+            : array();
+        foreach (array(
+            'review_state', 'deferred', 'duplicate_group', 'duplicate_only', 'duplicate_group_id',
+            'flags', 'quality_flags', 'video_issues', 'missing_time', 'analysis_state',
+        ) as $key) {
+            if (!array_key_exists($key, $filters) && array_key_exists($key, $payload)) {
+                $filters[$key] = $payload[$key];
+            }
+        }
+        return \Hmcc\Review\ReviewService::listItems($eventId, $batchId, $filters, self::currentUserId());
+    }
+
+    private static function reviewItemsDecide(array $input): array
+    {
+        self::requireAuthenticated();
+        $payload = self::reviewPayload($input);
+        $resourceId = self::requirePositiveInt($payload, 'resource_id');
+        $decision = array_key_exists('decision', $payload) && is_scalar($payload['decision'])
+            ? (string) $payload['decision']
+            : '';
+        $note = null;
+        if (array_key_exists('note', $payload) && $payload['note'] !== null) {
+            if (!is_scalar($payload['note'])) {
+                self::error('invalid_note', 'Decision note must be a string', 400);
+            }
+            $note = (string) $payload['note'];
+        }
+        $reason = null;
+        if (array_key_exists('reason', $payload) && $payload['reason'] !== null) {
+            if (!is_scalar($payload['reason'])) {
+                self::error('invalid_reason', 'Reason must be a string', 400);
+            }
+            $reason = (string) $payload['reason'];
+        }
+        return \Hmcc\Review\ReviewService::decide(
+            $resourceId,
+            $decision,
+            self::currentUserId(),
+            $note,
+            $reason,
+            self::reviewOptions($payload)
+        );
+    }
+
+    private static function reviewItemsDefer(array $input): array
+    {
+        self::requireAuthenticated();
+        $payload = self::reviewPayload($input);
+        $resourceId = self::requirePositiveInt($payload, 'resource_id');
+        if (!array_key_exists('deferred', $payload)) {
+            self::error('invalid_deferred', 'deferred is required', 400);
+        }
+        $deferred = self::parseBooleanInput($payload['deferred']);
+        if ($deferred === null) {
+            self::error('invalid_deferred', 'deferred must be true or false', 400);
+        }
+        return \Hmcc\Review\ReviewService::defer(
+            $resourceId,
+            $deferred,
+            self::currentUserId(),
+            self::reviewOptions($payload)
+        );
+    }
+
+    private static function reviewBatchesComplete(array $input): array
+    {
+        self::requireAuthenticated();
+        $payload = self::reviewPayload($input);
+        $batchId = self::requirePositiveInt($payload, 'batch_id');
+        return \Hmcc\Review\ReviewService::completeBatch($batchId, self::currentUserId(), self::reviewOptions($payload));
     }
 
     private static function currentUserId(): int
