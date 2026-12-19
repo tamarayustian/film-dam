@@ -16,3 +16,27 @@ function HookHmcc_workspaceAllSearch_pipeline_setup($search, $select, $sql_join,
     }
     \Hmcc\Library::applySearchPipelineFilters($sql_filter);
 }
+
+/**
+ * Allow the core upload_file() permission check only while our Uploader has
+ * already verified hmcc_review capability and batch assignment.
+ */
+function HookHmcc_workspaceAllUpload_file_permission_check_override()
+{
+    if (!class_exists('Hmcc\\Review\\Uploader', false)) {
+        return false;
+    }
+    return \Hmcc\Review\Uploader::isInternalUpload();
+}
+
+/**
+ * Allow core delete_resource() to permanently clean up a failed staging
+ * resource created by our uploader (internal failure cleanup only).
+ */
+function HookHmcc_workspaceAllCheck_single_delete()
+{
+    if (!class_exists('Hmcc\\Review\\Uploader', false)) {
+        return false;
+    }
+    return \Hmcc\Review\Uploader::isInternalDelete();
+}

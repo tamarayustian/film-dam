@@ -14,8 +14,8 @@ include __DIR__ . '/../../../include/authenticate.php';
 include_plugin_config('hmcc_workspace');
 register_plugin_language('hmcc_workspace');
 
-require __DIR__ . '/../include/Api.php';
-require __DIR__ . '/../include/Auth.php';
+require_once dirname(__DIR__) . '/include/Api.php';
+require_once dirname(__DIR__) . '/include/Auth.php';
 
 // Shared bootstrap payload (same CSRF token source as the `bootstrap` action).
 $bootstrap = \Hmcc\Api::bootstrapData();

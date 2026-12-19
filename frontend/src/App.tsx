@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { BootstrapCapabilities, BootstrapData } from './lib/api';
 import LibraryPage from './pages/LibraryPage';
+import EventsPage from './pages/EventsPage';
 
 export interface NavItem {
   id: string;
@@ -77,6 +78,8 @@ export default function App({ bootstrap = null }: AppProps) {
       <main className="hmcc-main">
         {route === 'library' && capabilities.library ? (
           <LibraryPage bootstrap={bootstrap} />
+        ) : route === 'review' && capabilities.review ? (
+          <EventsPage bootstrap={bootstrap} />
         ) : (
           <p className="hmcc-placeholder">Select a workspace.</p>
         )}

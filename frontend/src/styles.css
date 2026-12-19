@@ -554,3 +554,213 @@ body {
     gap: 10px;
   }
 }
+
+/* Task 4: Events + Upload Card modal */
+.hmcc-events {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.hmcc-events h1 {
+  margin: 0 0 4px;
+  font-size: 1.75rem;
+  letter-spacing: -0.01em;
+}
+
+.hmcc-new-event {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 14px;
+  align-items: end;
+  background: #fff;
+  border: 1px solid #e3e8ee;
+  border-radius: 10px;
+  padding: 18px;
+}
+
+.hmcc-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--hmcc-brand-ink);
+}
+
+.hmcc-field input,
+.hmcc-field select {
+  font: inherit;
+  font-weight: 400;
+  padding: 8px 10px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  background: #fff;
+  color: var(--hmcc-brand-ink);
+}
+
+.hmcc-events-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 12px;
+}
+
+.hmcc-event-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  background: #fff;
+  border: 1px solid #e3e8ee;
+  border-radius: 10px;
+  padding: 16px 18px;
+}
+
+.hmcc-event-title {
+  margin: 0 0 6px;
+  font-size: 1.15rem;
+}
+
+.hmcc-event-meta,
+.hmcc-event-counts {
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  color: var(--hmcc-brand-muted);
+  font-size: 0.9rem;
+}
+
+.hmcc-status-badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #e3eef7;
+  color: var(--hmcc-brand-primary);
+  font-weight: 600;
+}
+
+.hmcc-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.55);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 32px 16px;
+  z-index: 100;
+  overflow-y: auto;
+}
+
+.hmcc-modal {
+  width: min(760px, 100%);
+  background: #fff;
+  border-radius: 12px;
+  padding: 20px;
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.25);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.hmcc-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.hmcc-modal-header h2 {
+  margin: 0;
+  font-size: 1.35rem;
+}
+
+.hmcc-upload-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 14px;
+}
+
+.hmcc-dropzone {
+  border: 2px dashed #b6c4d4;
+  border-radius: 10px;
+  padding: 18px;
+  text-align: center;
+  background: #f8fafc;
+}
+
+.hmcc-dropzone input[type='file'] {
+  margin-top: 8px;
+}
+
+.hmcc-dropzone label.hmcc-button {
+  display: inline-block;
+  cursor: pointer;
+}
+
+.hmcc-upload-queue {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.hmcc-queue-item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: 10px;
+  align-items: center;
+  padding: 8px 10px;
+  border: 1px solid #e3e8ee;
+  border-radius: 8px;
+  font-size: 0.9rem;
+}
+
+.hmcc-queue-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.hmcc-queue-status {
+  color: var(--hmcc-brand-muted);
+}
+
+.hmcc-queue-done .hmcc-queue-status {
+  color: #14532d;
+  font-weight: 600;
+}
+
+.hmcc-queue-error .hmcc-queue-status,
+.hmcc-queue-invalid .hmcc-queue-status {
+  color: #7f1d1d;
+}
+
+.hmcc-queue-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.hmcc-upload-closed {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: #e7f6ec;
+  color: #14532d;
+}
+
+.hmcc-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}

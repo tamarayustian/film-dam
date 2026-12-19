@@ -88,3 +88,29 @@ export async function apiCall<T>(action: string, input: Record<string, unknown> 
   }
   return envelope.data as T;
 }
+
+/**
+ * POST a multipart action (currently only review.batches.upload). The browser
+ * sets the multipart boundary; only the CSRF header is added explicitly.
+ */
+export async function apiUpload<T>(action: string, formData: FormData): Promise<T> {
+  const url = `${getApiBaseUrl()}/pages/api.php`;
+  const headers: Record<string, string> = {};
+  if (csrfToken) {
+    headers['X-HMCC-CSRF'] = csrfToken;
+  }
+  formData.set('action', action);
+
+  const response = await fetch(url, {
+    method: 'POST',
+    headers,
+    body: formData,
+  });
+
+  const envelope = (await response.json()) as ApiEnvelope<T>;
+  if (!envelope.ok) {
+    const error = envelope.error ?? { code: 'unknown', message: 'Request failed' };
+    throw new ApiRequestError(error.code, error.message, envelope.status ?? response.status);
+  }
+  return envelope.data as T;
+}

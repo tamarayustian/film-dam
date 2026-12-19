@@ -14,6 +14,9 @@
 namespace Hmcc;
 
 require_once __DIR__ . '/Library.php';
+require_once __DIR__ . '/Review/Setup.php';
+require_once __DIR__ . '/Review/Events.php';
+require_once __DIR__ . '/Review/Uploader.php';
 
 class ApiException extends \RuntimeException
 {
@@ -129,6 +132,16 @@ class Api
         self::register('library.search', array(self::class, 'librarySearch'));
         self::register('library.asset', array(self::class, 'libraryAsset'));
         self::register('library.update_meta', array(self::class, 'libraryUpdateMeta'), true);
+        self::register('review.setup.run', array(self::class, 'reviewSetupRun'), true);
+        self::register('review.events.create', array(self::class, 'reviewEventsCreate'), true);
+        self::register('review.events.list', array(self::class, 'reviewEventsList'));
+        self::register('review.events.get', array(self::class, 'reviewEventsGet'));
+        self::register('review.events.close_cards', array(self::class, 'reviewEventsCloseCards'), true);
+        self::register('review.events.cancel', array(self::class, 'reviewEventsCancel'), true);
+        self::register('review.batches.create', array(self::class, 'reviewBatchesCreate'), true);
+        self::register('review.batches.list', array(self::class, 'reviewBatchesList'));
+        self::register('review.batches.upload', array(self::class, 'reviewBatchesUpload'), true);
+        self::register('review.batches.close', array(self::class, 'reviewBatchesClose'), true);
     }
 
     /**
@@ -204,6 +217,164 @@ class Api
         }
 
         return Library::updateMeta($ref, $patch);
+    }
+
+    /**
+     * `review.setup.run` mutation: create/find Library/_Review/_Quarantine
+     * collections under the workspace, validate fields and store config.
+     */
+    private static function reviewSetupRun(array $input): array
+    {
+        self::requireAuthenticated();
+        $workspaceId = Library::configInt('hmcc_library_workspace_id', 0);
+        if (array_key_exists('workspace_id', $input) && $input['workspace_id'] !== null && $input['workspace_id'] !== '') {
+            if (!is_numeric($input['workspace_id'])) {
+                self::error('invalid_workspace_id', 'workspace_id must be a numeric collection ID', 400);
+            }
+            $workspaceId = (int) $input['workspace_id'];
+        }
+        return \Hmcc\Review\Setup::ensureStructure($workspaceId);
+    }
+
+    private static function reviewEventsCreate(array $input): array
+    {
+        self::requireAuthenticated();
+        $userId = self::currentUserId();
+        $eventDate = isset($input['event_date']) && is_scalar($input['event_date']) ? (string) $input['event_date'] : '';
+        $displayName = isset($input['display_name']) && is_scalar($input['display_name']) ? (string) $input['display_name'] : '';
+        $expectedCards = null;
+        if (array_key_exists('expected_cards', $input) && $input['expected_cards'] !== null && $input['expected_cards'] !== '') {
+            if (!is_numeric($input['expected_cards']) || (int) $input['expected_cards'] != $input['expected_cards']) {
+                self::error('invalid_expected_cards', 'expected_cards must be a positive integer', 400);
+            }
+            $expectedCards = (int) $input['expected_cards'];
+        }
+        return \Hmcc\Review\Events::create($userId, $eventDate, $displayName, $expectedCards);
+    }
+
+    private static function reviewEventsList(array $input): array
+    {
+        self::requireAuthenticated();
+        return \Hmcc\Review\Events::list();
+    }
+
+    private static function reviewEventsGet(array $input): array
+    {
+        self::requireAuthenticated();
+        $eventId = self::requirePositiveInt($input, 'event_id');
+        return \Hmcc\Review\Events::get($eventId);
+    }
+
+    private static function reviewEventsCloseCards(array $input): array
+    {
+        self::requireAuthenticated();
+        $eventId = self::requirePositiveInt($input, 'event_id');
+        return \Hmcc\Review\Events::closeCards($eventId, self::currentUserId());
+    }
+
+    private static function reviewEventsCancel(array $input): array
+    {
+        self::requireAuthenticated();
+        $eventId = self::requirePositiveInt($input, 'event_id');
+        return \Hmcc\Review\Events::cancel($eventId, self::currentUserId());
+    }
+
+    private static function reviewBatchesCreate(array $input): array
+    {
+        self::requireAuthenticated();
+        $eventId = self::requirePositiveInt($input, 'event_id');
+        $cardLabel = isset($input['card_label']) && is_scalar($input['card_label']) ? (string) $input['card_label'] : '';
+        $clockOffset = 0;
+        if (array_key_exists('clock_offset_seconds', $input) && $input['clock_offset_seconds'] !== null && $input['clock_offset_seconds'] !== '') {
+            if (!is_numeric($input['clock_offset_seconds']) || (int) $input['clock_offset_seconds'] != $input['clock_offset_seconds']) {
+                self::error('invalid_clock_offset', 'clock_offset_seconds must be an integer', 400);
+            }
+            $clockOffset = (int) $input['clock_offset_seconds'];
+        }
+        $reviewerUserId = null;
+        if (array_key_exists('reviewer_user_id', $input) && $input['reviewer_user_id'] !== null && $input['reviewer_user_id'] !== '') {
+            $reviewerUserId = self::requirePositiveInt($input, 'reviewer_user_id');
+        }
+        return \Hmcc\Review\Events::createBatch(
+            $eventId,
+            $cardLabel,
+            self::currentUserId(),
+            $clockOffset,
+            $reviewerUserId
+        );
+    }
+
+    private static function reviewBatchesList(array $input): array
+    {
+        self::requireAuthenticated();
+        $eventId = null;
+        if (array_key_exists('event_id', $input) && $input['event_id'] !== null && $input['event_id'] !== '') {
+            $eventId = self::requirePositiveInt($input, 'event_id');
+        }
+        return \Hmcc\Review\Events::listBatches($eventId);
+    }
+
+    private static function reviewBatchesUpload(array $input): array
+    {
+        self::requireAuthenticated();
+        $batchId = self::requirePositiveInt($input, 'batch_id');
+        $file = isset($input['file']) && is_array($input['file']) ? $input['file'] : null;
+        if ($file === null || !isset($file['tmp_name']) || !is_string($file['tmp_name']) || $file['tmp_name'] === '') {
+            self::error('missing_file', 'No file was uploaded', 400);
+        }
+        $uploadError = isset($file['error']) ? (int) $file['error'] : UPLOAD_ERR_OK;
+        if ($uploadError !== UPLOAD_ERR_OK) {
+            if (in_array($uploadError, array(UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE), true)) {
+                self::error('file_too_large', 'The uploaded file exceeds the server upload limit', 413);
+            }
+            self::error('upload_error', 'The file upload did not complete', 400);
+        }
+
+        $originalFilename = '';
+        if (isset($input['original_filename']) && is_string($input['original_filename']) && trim($input['original_filename']) !== '') {
+            $originalFilename = $input['original_filename'];
+        } elseif (isset($file['name']) && is_string($file['name'])) {
+            $originalFilename = $file['name'];
+        }
+
+        $size = 0;
+        if (isset($input['size']) && is_numeric($input['size'])) {
+            $size = (int) $input['size'];
+        } elseif (isset($file['size']) && is_numeric($file['size'])) {
+            $size = (int) $file['size'];
+        }
+
+        return \Hmcc\Review\Uploader::acceptFile(
+            $batchId,
+            self::currentUserId(),
+            $file['tmp_name'],
+            $originalFilename,
+            $size
+        );
+    }
+
+    private static function reviewBatchesClose(array $input): array
+    {
+        self::requireAuthenticated();
+        $batchId = self::requirePositiveInt($input, 'batch_id');
+        return \Hmcc\Review\Uploader::closeBatch($batchId, self::currentUserId());
+    }
+
+    private static function currentUserId(): int
+    {
+        $userId = (int) ($GLOBALS['userref'] ?? 0);
+        if ($userId <= 0) {
+            self::error('unauthenticated', 'Authentication required', 401);
+        }
+        return $userId;
+    }
+
+    private static function requirePositiveInt(array $input, string $key): int
+    {
+        if (!array_key_exists($key, $input) || !is_numeric($input[$key]) || (int) $input[$key] <= 0) {
+            self::error('invalid_' . $key, "$key must be a positive integer", 400);
+        }
+        return (int) $input[$key];
     }
 
     /**
