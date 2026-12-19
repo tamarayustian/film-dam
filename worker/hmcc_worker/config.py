@@ -1,4 +1,16 @@
-"""Worker configuration loaded from environment variables (spec §5.8)."""
+"""Worker configuration loaded from environment variables (spec §5.8 / §11).
+
+Duplicate grouping / local CLIP environment variables (defaults in parens):
+* ``HMCC_DUP_COSINE_THRESHOLD`` (0.85) — minimum visual cosine similarity.
+* ``HMCC_DUP_TIME_WINDOW_S`` (15) — capture-time proximity window in seconds.
+* ``HMCC_DUP_VIDEO_FRAMES`` (8) — max sampled/stored video frame vectors used.
+* ``HMCC_DUP_FRAME_AGGREGATE`` (max) — ``max`` or ``mean`` frame-pair cosine.
+* ``HMCC_DUP_MAX_GROUP_SIZE`` (8) — conservative cap/split for large groups.
+* ``HMCC_DUP_HASH_CORROBORATE`` (false) — optional dHash confirmation.
+* ``HMCC_DUP_HASH_MAX_DISTANCE`` (10) — dHash Hamming distance when enabled.
+* ``HMCC_CLIP_URL`` (http://clip:8000) — local CLIP service ``/vector`` URL.
+* ``HMCC_CLIP_TIMEOUT_S`` (30) — local CLIP request timeout.
+"""
 from __future__ import annotations
 
 import os
@@ -71,10 +83,18 @@ class Config:
     video_max_duration_s: float = 120.0
     video_motion_threshold: float = 25.0
 
-    # Duplicate detection defaults (used by later group_duplicates task)
+    # Duplicate detection defaults (spec §6.4 / §11)
     dup_time_window_s: int = 15
     dup_cosine_threshold: float = 0.85
     dup_video_frames: int = 8
+    dup_frame_aggregate: str = "max"  # "max" or "mean" frame-pair cosine
+    dup_max_group_size: int = 8  # conservative cap for large/chained components
+    dup_hash_corroborate: bool = False  # optional dHash corroboration
+    dup_hash_max_distance: int = 10
+
+    # Local (on-premises) CLIP service used to embed sampled video frames
+    clip_url: str = "http://clip:8000"
+    clip_timeout_s: float = 30.0
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Config":
@@ -139,4 +159,12 @@ class Config:
             dup_time_window_s=get_int("HMCC_DUP_TIME_WINDOW_S", 15),
             dup_cosine_threshold=get_float("HMCC_DUP_COSINE_THRESHOLD", 0.85),
             dup_video_frames=get_int("HMCC_DUP_VIDEO_FRAMES", 8),
+            dup_frame_aggregate=(
+                str(get("HMCC_DUP_FRAME_AGGREGATE", "max")).strip().lower() or "max"
+            ),
+            dup_max_group_size=get_int("HMCC_DUP_MAX_GROUP_SIZE", 8),
+            dup_hash_corroborate=_bool(get("HMCC_DUP_HASH_CORROBORATE"), False),
+            dup_hash_max_distance=get_int("HMCC_DUP_HASH_MAX_DISTANCE", 10),
+            clip_url=str(get("HMCC_CLIP_URL", "http://clip:8000")).rstrip("/"),
+            clip_timeout_s=get_float("HMCC_CLIP_TIMEOUT_S", 30.0),
         )
