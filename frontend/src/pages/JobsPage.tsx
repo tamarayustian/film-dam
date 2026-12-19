@@ -68,6 +68,23 @@ function canRetry(job: JobSummary): boolean {
   return job.status === 'failed' || job.status === 'cancelled';
 }
 
+function totalPagesFromResult(result: JobsListResult, fallbackPerPage: number): number {
+  if (
+    typeof result.total_pages === 'number' &&
+    Number.isFinite(result.total_pages) &&
+    result.total_pages >= 0
+  ) {
+    return result.total_pages;
+  }
+  const total = typeof result.total === 'number' && Number.isFinite(result.total) ? result.total : 0;
+  const perPage =
+    typeof result.per_page === 'number' && Number.isFinite(result.per_page) && result.per_page > 0
+      ? result.per_page
+      : fallbackPerPage;
+  const pages = Math.ceil(total / perPage);
+  return pages > 0 ? pages : 0;
+}
+
 export default function JobsPage({ bootstrap: bootstrapProp = null }: JobsPageProps) {
   const bootstrap = useBootstrap(bootstrapProp);
   const canAdmin = Boolean(bootstrap?.capabilities?.jobs);
@@ -75,6 +92,7 @@ export default function JobsPage({ bootstrap: bootstrapProp = null }: JobsPagePr
   const [statusFilter, setStatusFilter] = useState('');
   const [items, setItems] = useState<JobSummary[]>([]);
   const [total, setTotal] = useState(0);
+  const [totalPages, setTotalPages] = useState(0);
   const [counts, setCounts] = useState<Record<JobStatus, number>>(() => emptyCounts());
   const [page, setPage] = useState(1);
   const [loading, setLoading] = useState(true);
@@ -106,6 +124,7 @@ export default function JobsPage({ bootstrap: bootstrapProp = null }: JobsPagePr
         setItems(Array.isArray(result.items) ? result.items : []);
         setTotal(typeof result.total === 'number' ? result.total : 0);
         setCounts(normalizeCounts(result.counts));
+        setTotalPages(totalPagesFromResult(result, PAGE_SIZE));
         setPage(1);
       } catch (err) {
         if (cancelled) {
@@ -113,6 +132,7 @@ export default function JobsPage({ bootstrap: bootstrapProp = null }: JobsPagePr
         }
         setItems([]);
         setTotal(0);
+        setTotalPages(0);
         setCounts(emptyCounts());
         setError(errorMessage(err, 'Could not load background jobs.'));
       } finally {
@@ -149,6 +169,7 @@ export default function JobsPage({ bootstrap: bootstrapProp = null }: JobsPagePr
       if (result.counts) {
         setCounts(normalizeCounts(result.counts));
       }
+      setTotalPages(totalPagesFromResult(result, PAGE_SIZE));
       setPage(nextPage);
     } catch (err) {
       setActionError(errorMessage(err, 'Could not load more jobs.'));
@@ -188,7 +209,45 @@ export default function JobsPage({ bootstrap: bootstrapProp = null }: JobsPagePr
         current.map((entry) => (entry.id === job.id ? { ...entry, ...updated } : entry)),
       );
       setNotice(`Job #${job.id} queued for retry.`);
-      setReloadKey((key) => key + 1);
+      // Refresh every currently loaded page instead of resetting to page 1 so
+      // a retry on a later page never discards already-loaded jobs.
+      try {
+        const refreshPageCount = page;
+        const refreshFilter = statusFilter;
+        const refreshed: JobSummary[] = [];
+        const seen = new Set<number>();
+        let latestTotal = total;
+        let latestCounts = counts;
+        let latestTotalPages = totalPages;
+        for (let p = 1; p <= refreshPageCount; p += 1) {
+          const input: Record<string, unknown> = { page: p, per_page: PAGE_SIZE };
+          if (refreshFilter) {
+            input.status = refreshFilter;
+          }
+          const result = await apiCall<JobsListResult>('jobs.list', input);
+          for (const entry of result.items ?? []) {
+            if (!seen.has(entry.id)) {
+              seen.add(entry.id);
+              refreshed.push(entry);
+            }
+          }
+          if (typeof result.total === 'number') {
+            latestTotal = result.total;
+          }
+          if (result.counts) {
+            latestCounts = normalizeCounts(result.counts);
+          }
+          latestTotalPages = totalPagesFromResult(result, PAGE_SIZE);
+        }
+        setItems(refreshed);
+        setTotal(latestTotal);
+        setCounts(latestCounts);
+        setTotalPages(latestTotalPages);
+      } catch (refreshErr) {
+        setActionError(
+          errorMessage(refreshErr, 'Job was retried, but the job list could not be refreshed.'),
+        );
+      }
     } catch (err) {
       setItems((current) =>
         current.map((entry) => (entry.id === job.id ? previous : entry)),
@@ -220,7 +279,7 @@ export default function JobsPage({ bootstrap: bootstrapProp = null }: JobsPagePr
     );
   }
 
-  const hasMore = items.length < total;
+  const hasMore = page < totalPages;
   const allCount = STATUS_ORDER.reduce((sum, status) => sum + (counts[status] ?? 0), 0);
 
   return (

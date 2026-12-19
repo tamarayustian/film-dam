@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 #
 # HMCC restore smoke test: restore a backup dump into a TEMPORARY database
-# (never the production database), verify key ResourceSpace + HMCC tables and
-# counts, then always drop the temporary database.
+# using a TEMPORARY restricted MySQL user (privileges only on that temp DB),
+# verify key ResourceSpace + HMCC tables and counts, then always drop the
+# temporary user and database.
 #
 # Usage:
 #   ./scripts/restore_smoke.sh [backup-file]
@@ -20,16 +21,26 @@
 #   DB_ADMIN_USER (root), DB_ADMIN_PASSWORD (required unless passwordless)
 #   EXPECTED_RESOURCE_COUNT (optional: fail if restored resource count differs)
 #
-# This script creates a fresh database named hmcc_restore_smoke_<utc>_<pid>_<rand>,
-# loads the dump into it, runs read-only checks, prints a PASS/FAIL summary,
-# and drops the temporary database in a trap on every exit path.
+# Safety:
+#   - Admin credentials are used only to check/create/drop the temporary
+#     database and temporary user (with ALL PRIVILEGES only on the temp DB).
+#   - The dump is preflight-scanned and any USE/CREATE DATABASE/DROP DATABASE/
+#     GRANT/REVOKE/user/plugin/LOAD DATA/OUTFILE or similar statement is
+#     rejected before provisioning.
+#   - Import and verification connect as the random temporary user with
+#     `mysql --one-database "$TMP_DB"` and a server-side privilege boundary
+#     limited to that temp database, so multi-database or fully-qualified
+#     statements cannot touch production data.
+#   - Temporary user/password are random and never logged.
+#   - Cleanup drops the temporary database and temporary user in a trap on
+#     every exit path and verifies both are gone.
 set -euo pipefail
 
 SCRIPT_NAME="$(basename "$0")"
 BACKUP_FILE="${1:-${BACKUP_FILE:-}}"
 
 usage() {
-    sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
@@ -85,42 +96,54 @@ fi
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/hmcc-restore-smoke.XXXXXX")" || die "could not create temp directory"
 TMP_DB="hmcc_restore_smoke_$(date -u +%Y%m%d%H%M%S)_$$_$RANDOM"
-DB_CREATED=0
+TMP_USER="hmccrs_$(date -u +%s)_$$_$RANDOM"
+TMP_USER_PASSWORD="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+TEMP_PROVISION_ATTEMPTED=0
+TEMP_USER_ATTEMPTED=0
 PASS_COUNT=0
 FAIL_COUNT=0
 
-mysql_query() {
-    # $1 = database (optional), $2 = SQL. Password travels via MYSQL_PWD only.
-    local database="$1"
-    local sql="$2"
+# --- admin client: provisioning and cleanup ONLY (SQL via stdin, never argv) -
+admin_exec() {
     if [[ "$RESTORE_DB_MODE" == "docker" ]]; then
-        if [[ -n "$database" ]]; then
-            MYSQL_PWD="$DB_ADMIN_PASSWORD" docker exec -i -e MYSQL_PWD "$DB_CONTAINER" \
-                mysql --user="$DB_ADMIN_USER" --default-character-set=utf8mb4 -N -B -D "$database" -e "$sql"
-        else
-            MYSQL_PWD="$DB_ADMIN_PASSWORD" docker exec -i -e MYSQL_PWD "$DB_CONTAINER" \
-                mysql --user="$DB_ADMIN_USER" --default-character-set=utf8mb4 -N -B -e "$sql"
-        fi
+        MYSQL_PWD="$DB_ADMIN_PASSWORD" docker exec -i -e MYSQL_PWD "$DB_CONTAINER" \
+            mysql --user="$DB_ADMIN_USER" --default-character-set=utf8mb4 "$@"
     else
-        if [[ -n "$database" ]]; then
-            MYSQL_PWD="$DB_ADMIN_PASSWORD" mysql --host="$DB_HOST" --port="$DB_PORT" --user="$DB_ADMIN_USER" \
-                --default-character-set=utf8mb4 -N -B -D "$database" -e "$sql"
-        else
-            MYSQL_PWD="$DB_ADMIN_PASSWORD" mysql --host="$DB_HOST" --port="$DB_PORT" --user="$DB_ADMIN_USER" \
-                --default-character-set=utf8mb4 -N -B -e "$sql"
-        fi
+        MYSQL_PWD="$DB_ADMIN_PASSWORD" mysql --host="$DB_HOST" --port="$DB_PORT" \
+            --user="$DB_ADMIN_USER" --default-character-set=utf8mb4 "$@"
     fi
 }
 
-run_mysql_import() {
-    local database="$1"
+admin_query() {
+    # $1 = SQL (passed on stdin; optional database selection not needed)
+    local sql="$1"
+    printf '%s\n' "$sql" | admin_exec -N -B
+}
+
+# --- restricted temp-user client: import and verification -------------------
+restricted_exec() {
     if [[ "$RESTORE_DB_MODE" == "docker" ]]; then
-        MYSQL_PWD="$DB_ADMIN_PASSWORD" docker exec -i -e MYSQL_PWD "$DB_CONTAINER" \
-            mysql --user="$DB_ADMIN_USER" --default-character-set=utf8mb4 "$database"
+        MYSQL_PWD="$TMP_USER_PASSWORD" docker exec -i -e MYSQL_PWD "$DB_CONTAINER" \
+            mysql --protocol=TCP --host=127.0.0.1 --port=3306 \
+            --user="$TMP_USER" --default-character-set=utf8mb4 "$@"
     else
-        MYSQL_PWD="$DB_ADMIN_PASSWORD" mysql --host="$DB_HOST" --port="$DB_PORT" --user="$DB_ADMIN_USER" \
-            --default-character-set=utf8mb4 "$database"
+        MYSQL_PWD="$TMP_USER_PASSWORD" mysql --host="$DB_HOST" --port="$DB_PORT" \
+            --protocol=TCP --user="$TMP_USER" --default-character-set=utf8mb4 "$@"
     fi
+}
+
+restricted_query() {
+    local database="$1"
+    local sql="$2"
+    printf '%s\n' "$sql" | restricted_exec -N -B -D "$database"
+}
+
+run_restricted_import() {
+    local database="$1"
+    local sql_file="$2"
+    # MariaDB's client --one-database tracks the database name from a
+    # positional database argument (not -D) when no USE statement is present.
+    restricted_exec --one-database "$database" < "$sql_file"
 }
 
 cleanup() {
@@ -128,15 +151,28 @@ cleanup() {
     trap - EXIT INT TERM
     set +e
     local cleanup_failed=0
-    if [[ "$DB_CREATED" -eq 1 ]]; then
-        log "dropping temporary database $TMP_DB"
-        if ! mysql_query "" "DROP DATABASE IF EXISTS \`$TMP_DB\`;"; then
-            log "ERROR: failed to drop temporary database $TMP_DB" >&2
+    if [[ "$TEMP_PROVISION_ATTEMPTED" -eq 1 ]]; then
+        log "dropping temporary database and temporary restricted user"
+        if ! admin_query "DROP DATABASE IF EXISTS \`$TMP_DB\`;" >/dev/null; then
+            log "ERROR: failed to drop temporary database" >&2
             cleanup_failed=1
-        else
-            leftover="$(mysql_query "" "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name = '$TMP_DB';" 2>/dev/null || echo unknown)"
-            if [[ "$leftover" != "0" ]]; then
-                log "ERROR: temporary database $TMP_DB still exists after drop (leftover=$leftover)" >&2
+        fi
+        if [[ "$TEMP_USER_ATTEMPTED" -eq 1 ]]; then
+            if ! admin_query "DROP USER IF EXISTS '$TMP_USER'@'localhost', '$TMP_USER'@'127.0.0.1', '$TMP_USER'@'%';" >/dev/null; then
+                log "ERROR: failed to drop temporary restricted user" >&2
+                cleanup_failed=1
+            fi
+        fi
+        local leftover_db leftover_user
+        leftover_db="$(admin_query "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name = '$TMP_DB';" 2>/dev/null || echo unknown)"
+        if [[ "$leftover_db" != "0" ]]; then
+            log "ERROR: temporary database still exists after drop (leftover=$leftover_db)" >&2
+            cleanup_failed=1
+        fi
+        if [[ "$TEMP_USER_ATTEMPTED" -eq 1 ]]; then
+            leftover_user="$(admin_query "SELECT COUNT(*) FROM mysql.user WHERE user = '$TMP_USER';" 2>/dev/null || echo unknown)"
+            if [[ "$leftover_user" != "0" ]]; then
+                log "ERROR: temporary restricted user still exists after drop (leftover=$leftover_user)" >&2
                 cleanup_failed=1
             fi
         fi
@@ -167,12 +203,9 @@ case "$TMP_DB" in
         ;;
     *) die "internal error: unsafe temporary database name" ;;
 esac
-
-# Verify connection before doing anything; also guard against name collision.
-if ! existing="$(mysql_query "" "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name = '$TMP_DB';")"; then
-    die "could not connect to database server (mode=$RESTORE_DB_MODE user=$DB_ADMIN_USER)"
+if [[ ${#TMP_USER} -gt 32 || ${#TMP_USER_PASSWORD} -lt 32 ]]; then
+    die "internal error: temporary user credentials invalid"
 fi
-[[ "$existing" == "0" ]] || die "temporary database $TMP_DB unexpectedly already exists"
 
 # Decode/decrypt/decompress to a temporary SQL file.
 case "$BACKUP_FILE" in
@@ -203,20 +236,59 @@ case "$BACKUP_FILE" in
 esac
 [[ -s "$TMP_DIR/restore.sql" ]] || die "restored SQL stream is empty"
 
-log "restoring $(basename "$BACKUP_FILE") into temporary database $TMP_DB (mode=$RESTORE_DB_MODE)"
-if ! mysql_query "" "CREATE DATABASE \`$TMP_DB\` CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;"; then
-    die "could not create temporary database $TMP_DB"
+# --- preflight: reject multi-database / privilege / file statements ---------
+unsafe_hits="$(grep -nEi \
+    '^[[:space:]]*(USE[[:space:]]|CREATE[[:space:]]+(DATABASE|SCHEMA|USER|ROLE|SERVER|TABLESPACE)|DROP[[:space:]]+(DATABASE|SCHEMA|USER|ROLE|SERVER|TABLESPACE)|ALTER[[:space:]]+(DATABASE|SCHEMA|USER|ROLE|SERVER|EVENT|TABLESPACE)|RENAME[[:space:]]+USER|GRANT[[:space:]]|REVOKE[[:space:]]|SET[[:space:]]+PASSWORD|INSTALL[[:space:]]+PLUGIN|UNINSTALL[[:space:]]+PLUGIN|LOAD[[:space:]]+DATA|FLUSH[[:space:]]+PRIVILEGES|RESET[[:space:]]+MASTER|CHANGE[[:space:]]+MASTER|PURGE[[:space:]]+BINARY[[:space:]]+LOGS)' \
+    "$TMP_DIR/restore.sql" | head -n 5 || true)"
+if [[ -z "$unsafe_hits" ]]; then
+    unsafe_hits="$(grep -nEi 'INTO[[:space:]]+(OUTFILE|DUMPFILE)' "$TMP_DIR/restore.sql" | head -n 5 || true)"
 fi
-DB_CREATED=1
-
-if ! run_mysql_import "$TMP_DB" < "$TMP_DIR/restore.sql"; then
-    log "ERROR: mysql import into $TMP_DB failed" >&2
+if [[ -n "$unsafe_hits" ]]; then
+    log "ERROR: unsafe SQL statement rejected before import (multi-database, privilege or file-write statement)" >&2
+    printf '%s\n' "$unsafe_hits" >&2
     exit 1
 fi
-log "import completed; running verification checks"
+
+# Verify admin connection before provisioning; guard against name collision.
+if ! existing="$(admin_query "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name = '$TMP_DB';")"; then
+    die "could not connect to database server (mode=$RESTORE_DB_MODE admin user=$DB_ADMIN_USER)"
+fi
+[[ "$existing" == "0" ]] || die "temporary database unexpectedly already exists"
+if ! existing_user="$(admin_query "SELECT COUNT(*) FROM mysql.user WHERE user = '$TMP_USER';")"; then
+    die "could not query mysql.user for temporary user collision"
+fi
+[[ "$existing_user" == "0" ]] || die "temporary restricted user unexpectedly already exists"
+
+log "restoring $(basename "$BACKUP_FILE") into temporary database $TMP_DB (mode=$RESTORE_DB_MODE, restricted temp user, --one-database)"
+
+# --- provision temporary database + restricted temporary user --------------
+TEMP_PROVISION_ATTEMPTED=1
+TEMP_USER_ATTEMPTED=1
+provision_sql="CREATE DATABASE \`$TMP_DB\` CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;
+CREATE USER '$TMP_USER'@'localhost' IDENTIFIED BY '$TMP_USER_PASSWORD';
+CREATE USER '$TMP_USER'@'127.0.0.1' IDENTIFIED BY '$TMP_USER_PASSWORD';
+CREATE USER '$TMP_USER'@'%' IDENTIFIED BY '$TMP_USER_PASSWORD';
+GRANT ALL PRIVILEGES ON \`$TMP_DB\`.* TO '$TMP_USER'@'localhost';
+GRANT ALL PRIVILEGES ON \`$TMP_DB\`.* TO '$TMP_USER'@'127.0.0.1';
+GRANT ALL PRIVILEGES ON \`$TMP_DB\`.* TO '$TMP_USER'@'%';
+FLUSH PRIVILEGES;"
+if ! admin_query "$provision_sql" >/dev/null 2>"$TMP_DIR/provision.err"; then
+    sed -e "s/$TMP_USER/[temp-user]/g" -e "s/$TMP_USER_PASSWORD/[redacted]/g" "$TMP_DIR/provision.err" >&2 || true
+    die "could not create temporary database/restricted user (admin needs CREATE/DROP DATABASE and CREATE/DROP USER privileges)"
+fi
+
+# --- import using restricted temp user, --one-database, privileges only tmp -
+if ! run_restricted_import "$TMP_DB" "$TMP_DIR/restore.sql" 2>"$TMP_DIR/import.err"; then
+    log "ERROR: mysql import into temporary database failed (restricted temp user / --one-database)" >&2
+    if [[ -s "$TMP_DIR/import.err" ]]; then
+        sed -e "s/$TMP_USER/[temp-user]/g" -e "s/$TMP_USER_PASSWORD/[redacted]/g" "$TMP_DIR/import.err" >&2 || true
+    fi
+    exit 1
+fi
+log "import completed; running verification checks as restricted temp user"
 
 # --- check 1: ResourceSpace schema version ----------------------------------
-if upgrade_level="$(mysql_query "$TMP_DB" "SELECT \`value\` FROM \`sysvars\` WHERE \`name\` = 'upgrade_system_level' LIMIT 1;" 2>/dev/null)" \
+if upgrade_level="$(restricted_query "$TMP_DB" "SELECT \`value\` FROM \`sysvars\` WHERE \`name\` = 'upgrade_system_level' LIMIT 1;" 2>/dev/null)" \
     && [[ -n "$upgrade_level" ]]; then
     pass "upgrade_system_level=$upgrade_level"
 else
@@ -224,7 +296,7 @@ else
 fi
 
 # --- check 2: resource count ------------------------------------------------
-if resource_count="$(mysql_query "$TMP_DB" "SELECT COUNT(*) FROM resource;" 2>/dev/null)" \
+if resource_count="$(restricted_query "$TMP_DB" "SELECT COUNT(*) FROM resource;" 2>/dev/null)" \
     && [[ "$resource_count" =~ ^[0-9]+$ ]]; then
     resource_ok=1
     if [[ -n "$EXPECTED_RESOURCE_COUNT" ]]; then
@@ -250,10 +322,10 @@ fi
 # --- check 3: hmcc_* tables and counts --------------------------------------
 EXPECTED_HMCC_TABLES="hmcc_action_label hmcc_action_suggestion hmcc_audit hmcc_batch hmcc_duplicate_group hmcc_duplicate_member hmcc_duplicate_run hmcc_event hmcc_face_cluster hmcc_face_cluster_member hmcc_face_observation hmcc_item hmcc_job hmcc_person"
 
-if hmcc_tables="$(mysql_query "$TMP_DB" "SELECT table_name FROM information_schema.tables WHERE table_schema = '$TMP_DB' AND table_name REGEXP '^hmcc_' ORDER BY table_name;" 2>/dev/null)"; then
+if hmcc_tables="$(restricted_query "$TMP_DB" "SELECT table_name FROM information_schema.tables WHERE table_schema = '$TMP_DB' AND table_name REGEXP '^hmcc_' ORDER BY table_name;" 2>/dev/null)"; then
     for table in $EXPECTED_HMCC_TABLES; do
         if printf '%s\n' "$hmcc_tables" | grep -qx "$table"; then
-            if count="$(mysql_query "$TMP_DB" "SELECT COUNT(*) FROM \`$table\`;" 2>/dev/null)" \
+            if count="$(restricted_query "$TMP_DB" "SELECT COUNT(*) FROM \`$table\`;" 2>/dev/null)" \
                 && [[ "$count" =~ ^[0-9]+$ ]]; then
                 pass "hmcc_table=$table rows=$count"
             else

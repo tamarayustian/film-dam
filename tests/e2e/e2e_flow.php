@@ -1340,6 +1340,40 @@ function e2e_run_verify(string $token, string $statePath): void
             );
         }
     }
+    e2e_as($reviewer);
+    $reviewerQuarantineSearch = \Hmcc\Library::search(array('event_id' => $eventId), 1, 100);
+    $reviewerQuarantineRefs = array_map('intval', array_column($reviewerQuarantineSearch['items'] ?? array(), 'ref'));
+    foreach ($rejectKeys as $key) {
+        $rejectRes = $resource($key);
+        e2e_assert(
+            !in_array($rejectRes, $reviewerQuarantineRefs, true),
+            "reviewer Library search excludes quarantine resource $key"
+        );
+        e2e_expect_error(
+            static function () use ($rejectRes): void {
+                \Hmcc\Library::asset($rejectRes);
+            },
+            "reviewer quarantine asset read $key denied",
+            403,
+            'forbidden'
+        );
+    }
+    e2e_expect_error(
+        static function () use ($eventId, $reviewer): void {
+            \Hmcc\Review\Finalizer::reopen($eventId, $reviewer);
+        },
+        'reviewer reopen finalized event denied',
+        403,
+        'forbidden'
+    );
+    e2e_expect_error(
+        static function (): void {
+            \Hmcc\Review\Quarantine::purgeExpired();
+        },
+        'reviewer quarantine purge denied',
+        403,
+        'forbidden'
+    );
     e2e_as($lead);
     e2e_expect_error(
         static function () use ($resource, $lead): void {
@@ -1710,45 +1744,71 @@ function e2e_run_cleanup(string $statePath): void
                 ps_param_fill($resources, 'i')
             );
         }
+        $fixtureEventId = (int) ($state['event_id'] ?? 0);
+        // Duplicate members are removed strictly through duplicate groups
+        // created for this fixture event; never by fixture item IDs (R17).
         ps_query(
-            'DELETE FROM resource_face WHERE ref > ?',
-            array('i', (int) ($extra['resource_face_max'] ?? 0))
+            'DELETE FROM hmcc_duplicate_member
+              WHERE group_id IN (
+                  SELECT id FROM hmcc_duplicate_group WHERE id > ? AND event_id = ?
+              )',
+            array('i', (int) $extra['hmcc_duplicate_group'], 'i', $fixtureEventId)
         );
         ps_query(
-            'DELETE FROM resource_clip_vector WHERE ref > ?',
-            array('i', (int) ($extra['resource_clip_vector_max'] ?? 0))
+            'DELETE FROM hmcc_duplicate_group WHERE id > ? AND event_id = ?',
+            array('i', (int) $extra['hmcc_duplicate_group'], 'i', $fixtureEventId)
         );
         ps_query(
-            'DELETE FROM hmcc_duplicate_member WHERE group_id IN (SELECT id FROM hmcc_duplicate_group WHERE id > ?) OR item_id > ?',
-            array('i', (int) $extra['hmcc_duplicate_group'], 'i', (int) ($baselines['hmcc_item_max'] ?? 0))
+            'DELETE FROM hmcc_duplicate_run WHERE id > ? AND event_id = ?',
+            array('i', (int) $extra['hmcc_duplicate_run'], 'i', $fixtureEventId)
         );
-        ps_query('DELETE FROM hmcc_duplicate_group WHERE id > ?', array('i', (int) $extra['hmcc_duplicate_group']));
-        ps_query('DELETE FROM hmcc_duplicate_run WHERE id > ?', array('i', (int) $extra['hmcc_duplicate_run']));
+        // Face cluster members are removed strictly through fixture clusters
+        // (new cluster IDs); never by fixture observation IDs (R17).
         ps_query(
-            'DELETE FROM hmcc_face_cluster_member WHERE cluster_id > ? OR observation_id > ?',
-            array('i', (int) $extra['hmcc_face_cluster'], 'i', (int) $extra['hmcc_face_observation'])
+            'DELETE FROM hmcc_face_cluster_member
+              WHERE cluster_id IN (
+                  SELECT id FROM hmcc_face_cluster WHERE id > ?
+              )',
+            array('i', (int) $extra['hmcc_face_cluster'])
         );
         ps_query('DELETE FROM hmcc_face_cluster WHERE id > ?', array('i', (int) $extra['hmcc_face_cluster']));
-        ps_query('DELETE FROM hmcc_face_observation WHERE id > ?', array('i', (int) $extra['hmcc_face_observation']));
+        if (!empty($resources)) {
+            ps_query(
+                'DELETE FROM hmcc_face_observation WHERE resource_id IN (' . ps_param_insert(count($resources)) . ')',
+                ps_param_fill($resources, 'i')
+            );
+        }
         ps_query('DELETE FROM hmcc_person WHERE id > ?', array('i', (int) $extra['hmcc_person']));
 
         // Remove disposable person field (and its nodes/keywords) before generic cleanup.
         e2e_delete_field_completely((int) ($fixtures['person_field'] ?? 0));
 
-        // Include any fixture-created collections beyond the explicit list (final collections).
+        // Include final collection created during verification (via fixture
+        // event final_collection_id) and explicit fixture collections only.
         $collectionRefs = array_map('intval', $fixtures['collections'] ?? array());
-        $newCollections = array_map(
-            'intval',
-            ps_array('SELECT ref AS value FROM collection WHERE ref > ?', array('i', (int) ($baselines['collection_max'] ?? 0)))
-        );
-        $fixtures['collections'] = array_values(array_unique(array_merge($collectionRefs, $newCollections)));
+        if ($fixtureEventId > 0) {
+            $finalCollectionId = (int) ps_value(
+                'SELECT final_collection_id AS `value` FROM hmcc_event WHERE id = ?',
+                array('i', $fixtureEventId),
+                0
+            );
+            if ($finalCollectionId > 0) {
+                $collectionRefs[] = $finalCollectionId;
+            }
+        }
+        $fixtures['collections'] = array_values(array_unique(array_filter($collectionRefs)));
 
         // Shared helper deletes resources/action field/collections/users/groups,
         // new nodes/keywords and hmcc workflow rows above baseline.
         hmcc_review_test_cleanup($fixtures, $configSnapshot);
 
-        // Remove any resource_log rows created by this run (above baseline max).
-        ps_query('DELETE FROM resource_log WHERE ref > ?', array('i', (int) ($baselines['resource_log_max'] ?? 0)));
+        // Remove resource_log rows belonging to fixture resources only.
+        if (!empty($resources)) {
+            ps_query(
+                'DELETE FROM resource_log WHERE resource IN (' . ps_param_insert(count($resources)) . ')',
+                ps_param_fill($resources, 'i')
+            );
+        }
         e2e_clear_caches();
         setup_user(get_user(1));
 

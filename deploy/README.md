@@ -93,10 +93,12 @@ the local filestore read-only; originals are read from Wasabi with read-only
 S3 credentials.
 
 ```bash
-# On the production host, from the repository deploy directory:
+# On the production host, from the repository root (e.g. /srv/hmcc):
+cd /srv/hmcc
 cp deploy/.env.example deploy/.env
 chmod 600 deploy/.env
 # edit deploy/.env with real DB, filestore, read-only Wasabi, Ollama values
+# deploy/.env is a secret file: owner-readable only (mode 600), never committed
 docker compose -f deploy/docker-compose.worker.yml config   # validates config
 docker compose -f deploy/docker-compose.worker.yml build hmcc-worker
 docker compose -f deploy/docker-compose.worker.yml up -d hmcc-worker
@@ -234,13 +236,15 @@ quarterly (and after any backup configuration change). See the runbook for
 full schedule and secrets handling.
 
 ```bash
+# The backup env file must exist, be readable by the cron/root user and be
+# mode 600 (for example install -m 600 /dev/null /etc/hmcc/backup.env).
 # Nightly (environment loaded from a root-only env file):
 set -a; . /etc/hmcc/backup.env; set +a
 /srv/hmcc/scripts/backup.sh
 
 # Quarterly restore smoke into a temporary database (auto-drops on exit):
 set -a; . /etc/hmcc/backup.env; set +a
-EXPECTED_RESOURCE_COUNT=334 scripts/restore_smoke.sh /var/backups/hmcc/db/hmcc-db-<timestamp>.sql.gz.age
+EXPECTED_RESOURCE_COUNT=334 /srv/hmcc/scripts/restore_smoke.sh /var/backups/hmcc/db/hmcc-db-<timestamp>.sql.gz.age
 ```
 
 - Database dumps use `mysqldump --single-transaction --routines --events --triggers`,
@@ -251,7 +255,11 @@ EXPECTED_RESOURCE_COUNT=334 scripts/restore_smoke.sh /var/backups/hmcc/db/hmcc-d
   B2 must be a deliberate lifecycle/retention action, not part of the nightly
   job.
 - Restore drills always restore into a fresh temporary database named
-  `hmcc_restore_smoke_*` and never touch the production database.
+  `hmcc_restore_smoke_*` and never touch the production database. The script
+  preflight-rejects multi-database/privilege/file-write statements, creates a
+  random temporary MySQL user granted privileges only on that temp database,
+  imports with `mysql --one-database`, verifies as that restricted user, and
+  always drops the temporary user and database in a trap.
 
 ## Monitoring, logs and secrets rotation
 

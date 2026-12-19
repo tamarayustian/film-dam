@@ -230,14 +230,18 @@ the admin actor.
    requires tools/env, no network/secrets printed), then run a real backup
    during setup and verify B2 object listing/size.
 5. Add crontab (example 03:30 HKT nightly, after DB purge time; adjust to
-   avoid peak hours and monitor duration):
+   avoid peak hours and monitor duration). Ensure `/etc/hmcc/backup.env`
+   exists and is mode 600 owned by root/the deploy user before installing the
+   entry:
 
 ```cron
-30 3 * * * . /etc/hmcc/backup.env && export $(cut -d= -f1 /etc/hmcc/backup.env) && /srv/hmcc/scripts/backup.sh >> /var/log/hmcc_backup.log 2>&1
+30 3 * * * set -a; . /etc/hmcc/backup.env; set +a; /srv/hmcc/scripts/backup.sh >> /var/log/hmcc_backup.log 2>&1
 ```
 
-(Use a maintainers' standard env loader appropriate for the host; never echo
-secret env values in logs.)
+(`set -a` exports every variable sourced from the bash-compatible env file;
+comments in the file are ignored and no `cut`/`export` command substitution is
+used. If the env file is unreadable, the shell exits non-zero; check the log
+and cron mail/alerting.)
 
 6. Ensure DB user has privileges for `mysqldump --single-transaction
    --routines --events --triggers` (SELECT, SHOW VIEW, TRIGGER, EVENT; use a
@@ -247,9 +251,18 @@ secret env values in logs.)
 ### 6.3 Restore procedure and quarterly drill
 
 `scripts/restore_smoke.sh` restores into a **temporary database**
-(`hmcc_restore_smoke_*`) and always drops it on exit; it never touches the
-production database. It verifies `upgrade_system_level` from `sysvars`,
-resource count, and each of the 14 `hmcc_*` tables with row counts.
+(`hmcc_restore_smoke_*`) using a random **temporary restricted MySQL user**
+whose privileges are limited to that temp database, imports with
+`mysql --one-database`, and always drops the temporary user and database on
+exit; it never touches the production database. Before provisioning it
+preflight-rejects multi-database/privilege/file-write statements (`USE`,
+`CREATE/DROP/ALTER DATABASE|SCHEMA`, `GRANT`, `REVOKE`, user/plugin/`LOAD
+DATA`/`OUTFILE` statements); fully-qualified writes to other databases are
+blocked by the restricted user's privileges (and rejected by the server). The
+admin account is used only for collision checks and creating/dropping the
+temp database and user. It verifies `upgrade_system_level` from `sysvars`,
+resource count, and each of the 14 `hmcc_*` tables with row counts; temp
+credentials are random and never logged.
 
 ```bash
 # Quarterly drill (host mysql client or Docker DB container):
@@ -263,6 +276,12 @@ DB_ADMIN_PASSWORD=<db-admin-password> \
   EXPECTED_RESOURCE_COUNT=335 \
   ./scripts/restore_smoke.sh /path/to/demo.sql.gz
 ```
+
+The admin account needs `CREATE/DROP DATABASE` and `CREATE/DROP USER`
+privileges (plus `SELECT` on `mysql.user`/`information_schema`); the temp
+user receives ``ALL PRIVILEGES ON `hmcc_restore_smoke_*`.*`` only. A malicious
+dump containing `USE mysql;` or a fully-qualified write to production fails
+before/at import, and cleanup verifies the temp user and database are gone.
 
 Connection modes: `RESTORE_DB_MODE=auto` uses host `mysql` if present,
 otherwise `docker exec` into `DB_CONTAINER` (default `resourcespace11-db`).

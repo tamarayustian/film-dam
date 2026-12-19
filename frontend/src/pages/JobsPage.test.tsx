@@ -313,6 +313,50 @@ describe('JobsPage', () => {
     });
   });
 
+  it('keeps loaded pages when retrying a job and uses total_pages for pagination', async () => {
+    const failed = makeJob({ id: 4, type: 'suggest_actions', status: 'failed', attempts: 3, max_attempts: 3 });
+    const running = makeJob({ id: 5, type: 'analyze_item', status: 'succeeded' });
+    const page2Job = makeJob({ id: 9, type: 'cluster_faces', status: 'succeeded' });
+    let retried = false;
+    const listCalls: number[] = [];
+    mockedApiCall.mockImplementation(async (action, input) => {
+      if (action === 'jobs.list') {
+        const requestedPage = (input as { page?: number }).page ?? 1;
+        listCalls.push(requestedPage);
+        if (requestedPage === 1) {
+          return makeListResult(
+            [retried ? { ...failed, status: 'queued', attempts: 0 } : failed, running],
+            { total: 3, page: 1, per_page: 2, total_pages: 2 },
+          );
+        }
+        return makeListResult([page2Job], { total: 3, page: 2, per_page: 2, total_pages: 2 });
+      }
+      if (action === 'jobs.retry') {
+        retried = true;
+        return { ...failed, status: 'queued', attempts: 0 };
+      }
+      throw new Error(`unexpected action ${action}`);
+    });
+
+    render(<JobsPage bootstrap={bootstrap} />);
+    await screen.findByTestId('job-4');
+    fireEvent.click(screen.getByRole('button', { name: /load more/i }));
+    expect(await screen.findByTestId('job-9')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /load more/i })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /retry job 4/i }));
+    await waitFor(() => {
+      expect(listCalls.filter((p) => p === 1).length).toBeGreaterThanOrEqual(2);
+      expect(listCalls.filter((p) => p === 2).length).toBeGreaterThanOrEqual(2);
+    });
+    expect(mockedApiCall).toHaveBeenCalledWith('jobs.retry', { job_id: 4 });
+    expect(screen.getByTestId('job-9')).toBeInTheDocument();
+    expect(screen.getAllByTestId(/^job-\d+$/)).toHaveLength(3);
+    await waitFor(() => {
+      expect(within(screen.getByTestId('job-4')).getByText('Queued')).toBeInTheDocument();
+    });
+  });
+
   it('shows an unavailable state with no API calls or controls for non-job-admins', async () => {
     render(
       <JobsPage
