@@ -56,9 +56,9 @@ def run_forever(
 ) -> None:
     """Claim and dispatch Python-owned jobs until stopped."""
     stop_event = stop_event or threading.Event()
-    # Only claim types with registered handlers (currently analyze_item and
-    # group_duplicates); PYTHON_JOB_TYPES documents the full set owned by this
-    # worker across tasks.
+    # Only claim types with registered handlers (analyze_item,
+    # group_duplicates, detect_faces_item, cluster_faces); PYTHON_JOB_TYPES
+    # documents the full set owned by this worker across tasks.
     types = list(job_types) if job_types is not None else list(JOB_HANDLERS.keys())
     poll_seconds = max(0.05, float(ctx.config.poll_seconds))
 

@@ -10,6 +10,12 @@ Duplicate grouping / local CLIP environment variables (defaults in parens):
 * ``HMCC_DUP_HASH_MAX_DISTANCE`` (10) — dHash Hamming distance when enabled.
 * ``HMCC_CLIP_URL`` (http://clip:8000) — local CLIP service ``/vector`` URL.
 * ``HMCC_CLIP_TIMEOUT_S`` (30) — local CLIP request timeout.
+* ``HMCC_FACES_URL`` (http://faces:8001) — local faces service ``/extract_faces`` URL.
+* ``HMCC_FACES_TIMEOUT_S`` (30) — local faces request timeout.
+* ``HMCC_FACE_VIDEO_SAMPLES`` (6) — max evenly spaced frames sampled per video.
+* ``HMCC_MIN_FACE_DET_SCORE`` (0.65) — minimum face detection score.
+* ``HMCC_MIN_FACE_BBOX_PX`` (48) — minimum face bbox width/height in pixels.
+* ``HMCC_FACE_CLUSTER_THRESHOLD`` (0.62) — minimum cosine similarity for clustering.
 """
 from __future__ import annotations
 
@@ -96,6 +102,14 @@ class Config:
     clip_url: str = "http://clip:8000"
     clip_timeout_s: float = 30.0
 
+    # Local (on-premises) faces service and face quality/clustering defaults
+    faces_url: str = "http://faces:8001"
+    faces_timeout_s: float = 30.0
+    face_video_samples: int = 6
+    min_face_det_score: float = 0.65
+    min_face_bbox_px: int = 48
+    face_cluster_threshold: float = 0.62
+
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Config":
         env = os.environ if env is None else env
@@ -167,4 +181,10 @@ class Config:
             dup_hash_max_distance=get_int("HMCC_DUP_HASH_MAX_DISTANCE", 10),
             clip_url=str(get("HMCC_CLIP_URL", "http://clip:8000")).rstrip("/"),
             clip_timeout_s=get_float("HMCC_CLIP_TIMEOUT_S", 30.0),
+            faces_url=str(get("HMCC_FACES_URL", "http://faces:8001")).rstrip("/"),
+            faces_timeout_s=get_float("HMCC_FACES_TIMEOUT_S", 30.0),
+            face_video_samples=get_int("HMCC_FACE_VIDEO_SAMPLES", 6),
+            min_face_det_score=get_float("HMCC_MIN_FACE_DET_SCORE", 0.65),
+            min_face_bbox_px=get_int("HMCC_MIN_FACE_BBOX_PX", 48),
+            face_cluster_threshold=get_float("HMCC_FACE_CLUSTER_THRESHOLD", 0.62),
         )
