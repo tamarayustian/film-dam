@@ -1,0 +1,1323 @@
+diff --git a/s3_storage/hooks/all.php b/s3_storage/hooks/all.php
+index bf9b3dd..9baa2f5 100644
+--- a/s3_storage/hooks/all.php
++++ b/s3_storage/hooks/all.php
+@@ -6,6 +6,81 @@ global $baseurl;
+ include_once (__DIR__) . '/../include/s3_storage_functions.php';
+ 
+ 
++/**
++* RS 11 compatibility: upload the original resource to S3 after upload_file()
++* (ResourceSpace 11 pages/upload_batch.php calls hook('upload_original_extra')
++* with pagename upload_batch; the 9.6-specific upload_plupload hook is not
++* loaded). Store the object at the filestore-relative path and replace the
++* local original with a zero-byte placeholder.
++*
++* @param integer $ref  Resource ref.
++*
++* @return boolean
++*/
++function HookS3_storageAllUpload_original_extra($ref)
++    {
++    global $s3_storage_enable;
++
++    if(!$s3_storage_enable)
++        {
++        return false;
++        }
++    $ref = (int)$ref;
++    $extension = (string) ps_value(
++        "SELECT file_extension AS `value` FROM resource WHERE ref = ?",
++        array("i", $ref),
++        ""
++    );
++    if($extension === "")
++        {
++        debug('ERROR UPLOAD_ORIGINAL_EXTRA S3: Resource not found: ' . $ref);
++        return false;
++        }
++    $fs_path = get_resource_path($ref, true, '', false, $extension);
++    if(!is_file($fs_path) || filesize_unlimited($fs_path) <= 1)
++        {
++        debug('UPLOAD_ORIGINAL_EXTRA S3: No local original to upload (placeholder/missing) for ref ' . $ref);
++        return false;
++        }
++    $s3_object = s3_object_path($fs_path);
++    $upload_result = s3_object_upload($fs_path, $s3_object);
++    if($upload_result === false)
++        {
++        debug('ERROR UPLOAD_ORIGINAL_EXTRA S3: Upload failed for ' . $s3_object);
++        return false;
++        }
++    s3_file_placeholder($fs_path);
++    return true;
++    }
++
++
++/**
++* RS 11 compatibility: upload an alternative original file to S3.
++*
++* @param string $path  Local filestore alternative file path.
++*
++* @return boolean
++*/
++function HookS3_storageAllUpload_alternative_extra($path)
++    {
++    global $s3_storage_enable;
++
++    if(!$s3_storage_enable || !is_string($path) || !is_file($path) || filesize_unlimited($path) <= 1)
++        {
++        return false;
++        }
++    $s3_object = s3_object_path($path);
++    $upload_result = s3_object_upload($path, $s3_object);
++    if($upload_result === false)
++        {
++        debug('ERROR UPLOAD_ALTERNATIVE_EXTRA S3: Upload failed for ' . $s3_object);
++        return false;
++        }
++    s3_file_placeholder($path);
++    return true;
++    }
++
++
+ /**
+ * Hook to save the original resource as an alternative file in S3 storage.
+ *
+@@ -86,7 +161,8 @@ function HookS3_storageAllDelete_resource_path_extra($dirpath)
+     {
+     if(is_dir($dirpath))
+         {
+-        $s3_object = s3_object_path($dirpath);
++        // Trailing slash restricts the listing/deletion to this resource folder.
++        $s3_object = s3_object_path($dirpath, true);
+         debug('DELETE_RESOURCE_PATH_EXTRA S3 Object Path:' . $dirpath);
+ 
+         $s3_object_list = s3_object_list($s3_object);
+@@ -209,7 +285,7 @@ function HookS3_storageAllCreatetempfile_copy($path, $tmpfile)
+     // Check the filestore file for its size; if not a zero-byte original placeholder file, return with no action.
+     debug('HOOK CREATETEMPFILE_COPY From: ' . $path);
+     debug('HOOK CREATETEMPFILE_COPY To: ' . $tmpfile);
+-    if(filesize_unlimited($path) <= 1)
++    if(is_file($path) && filesize_unlimited($path) <= 1)
+         {
+         // Check if the resource is a resource type not using S3 storage.
+         s3_check_resource_type($ref);
+@@ -268,6 +344,13 @@ function HookS3_storageAllCreate_previews_extra($ref)
+     if($s3_result)
+         {
+         $s3_file = s3_object_download($s3_object, $fs_path);
++        if($s3_file === false)
++            {
++            return false;
++            }
++        // Remember that this local original was only materialised for previews;
++        // afterpreviewcreation() removes it and restores the placeholder.
++        $GLOBALS['s3_storage_preview_materialised'][(int)$ref] = true;
+         }
+     else
+         {
+@@ -281,24 +364,49 @@ function HookS3_storageAllCreate_previews_extra($ref)
+ 
+ 
+ /**
+-* Hook to delete the filestore original file downloaded from S3 storage for preview re-creation and create a new
+-* placeholder file.
++* RS 11 compatibility: core calls afterpreviewcreation with ($ref, $alternative,
++* $generateall), not a path. Only clean up an original that create_previews_extra
++* downloaded from S3 for preview regeneration; during a normal upload the real
++* local original must stay in place until upload_original_extra runs.
+ *
+-* @param string $fs_path   Path to local filestore file.
++* @param integer $ref          Resource ID.
++* @param integer $alternative  Alternative file ID.
++* @param boolean $generateall  Whether all previews were generated.
+ *
+-* @return
++* @return boolean
+ */
+-function HookS3_storageAllAfterpreviewcreation($fs_path)
++function HookS3_storageAllAfterpreviewcreation($ref, $alternative = -1, $generateall = false)
+     {
+-    // Delete the filestore original file (not the zero-byte placeholder file) if it exists.
+-    if(is_file($fs_path) && filestore_unlimited($fs_path) > 1)
++    if(!is_int($ref) && !ctype_digit((string)$ref))
++        {
++        // Legacy 9.6 signature passed the filestore path.
++        if(is_string($ref) && is_file($ref) && filesize_unlimited($ref) > 1)
++            {
++            unlink($ref);
++            s3_file_placeholder($ref);
++            }
++        return true;
++        }
++    $ref = (int)$ref;
++    if(empty($GLOBALS['s3_storage_preview_materialised'][$ref]))
++        {
++        return true;
++        }
++    unset($GLOBALS['s3_storage_preview_materialised'][$ref]);
++    $fs_resource = get_resource_data($ref);
++    if(!is_array($fs_resource))
++        {
++        return false;
++        }
++    $fs_path = get_resource_path($ref, true, '', false, $fs_resource['file_extension']);
++    // Delete the filestore original file downloaded from S3 (not the zero-byte placeholder) and restore placeholder.
++    if(is_file($fs_path) && filesize_unlimited($fs_path) > 1)
+         {
+         $result = unlink($fs_path);
+         debug('AFTERPREVIEWCREATION Delete Original File Result: ' . boolean_convert($result, 'ok'));
+         }
+-
+-    // Create a new filestore original zero-byte placeholder file.
+     s3_file_placeholder($fs_path);
++    return true;
+     }
+ 
+ 
+diff --git a/s3_storage/hooks/check.php b/s3_storage/hooks/check.php
+index 2221c41..096a7a2 100644
+--- a/s3_storage/hooks/check.php
++++ b/s3_storage/hooks/check.php
+@@ -2,7 +2,7 @@
+ // s3_storage Plugin check.php Hooks File
+ // This file adds hook functions to the ../pages/check.php page.
+ 
+-include_once '../plugins/s3_storage/include/s3_storage_functions.php';
++include_once dirname(__FILE__) . '/../include/s3_storage_functions.php';
+ 
+ 
+ /**
+diff --git a/s3_storage/hooks/collection_download.php b/s3_storage/hooks/collection_download.php
+index f05dfac..4332598 100644
+--- a/s3_storage/hooks/collection_download.php
++++ b/s3_storage/hooks/collection_download.php
+@@ -2,7 +2,7 @@
+ // s3_storage Plugin collection_download.php Hooks File
+ // This file adds hook functions to the ../pages/collection_download.php page.
+ 
+-include_once '../plugins/s3_storage/include/s3_storage_functions.php';
++include_once dirname(__FILE__) . '/../include/s3_storage_functions.php';
+ 
+ 
+ /**
+diff --git a/s3_storage/hooks/delete.php b/s3_storage/hooks/delete.php
+index f859959..4042936 100644
+--- a/s3_storage/hooks/delete.php
++++ b/s3_storage/hooks/delete.php
+@@ -2,7 +2,7 @@
+ // s3_storage Plugin delete.php Hooks File
+ // This file adds hook functions to the ../pages/delete.php page.
+ 
+-include_once '../plugins/s3_storage/include/s3_storage_functions.php';
++include_once dirname(__FILE__) . '/../include/s3_storage_functions.php';
+ 
+ 
+ /**
+diff --git a/s3_storage/hooks/download.php b/s3_storage/hooks/download.php
+index 09d49f9..a849cc0 100644
+--- a/s3_storage/hooks/download.php
++++ b/s3_storage/hooks/download.php
+@@ -2,46 +2,61 @@
+ // s3_storage Plugin download.php Hooks File
+ // This file adds hook functions to the ../pages/download.php page.
+ 
+-include_once '../plugins/s3_storage/include/s3_storage_functions.php';
++include_once dirname(__FILE__) . '/../include/s3_storage_functions.php';
+ 
+ /**
+ * Hook to download an original resource from S3 storage.
+ *
++* ResourceSpace 11 serves previews through download.php too (hide_real_filepath);
++* local preview files exist and must keep using the local path. Only zero-byte
++* original placeholders are fetched from S3 into a temp file.
++*
+ * @param string $path   Path to local filestore file to save the downloaded S3 object(file).
+ *
+-* @return               TRUE on success or FALSE.
++* @return array         ('fs_tmpfile' => ..., 'status' => bool)
+ */
+ function HookS3_storageDownloadDownload_resource_extra($path)
+     {
+     global $s3_storage_enable;
+ 
++    $result = array('fs_tmpfile' => '', 'status' => false);
+     // Download the file from S3 storage.
+-    if($s3_storage_enable)
++    if($s3_storage_enable && is_string($path) && $path !== '')
+         {
+         try
+             {
++            // Local previews and local originals (>1 byte) are served directly.
++            if(is_file($path) && filesize_unlimited($path) > 1)
++                {
++                return $result;
++                }
++
+             // Determine the local S3 object tmpfile name.
+             $fs_tmpfile = s3_file_tempname($path);
+-            $result['fs_tmpfile'] = $fs_tmpfile;
+ 
+             // Determine the object path, check if it exists, and download the original file from a S3 bucket.
+             $s3_object = s3_object_path($path, false);
+             $s3_result = s3_object_exists($s3_object);
+             if($s3_result)
+                 {
+-                s3_object_download($s3_object, $fs_tmpfile);
++                if(s3_object_download($s3_object, $fs_tmpfile) === false)
++                    {
++                    debug('ERROR DOWNLOAD_RESOURCE_EXTRA: S3 download failed for ' . $s3_object);
++                    return $result;
++                    }
++                $result['fs_tmpfile'] = $fs_tmpfile;
+                 $result['status'] = true;
+                 }
+             else
+                 {
+-                debug('ERROR DOWNLOAD_RESOURCE_EXTRA: S3 object Does Not Exist');
++                debug('ERROR DOWNLOAD_RESOURCE_EXTRA: S3 object Does Not Exist: ' . $s3_object);
+                 $result['status'] = false;
+                 }
+             }
+-        catch(Exception $e)
++        catch(Throwable $e)
+             {
+             debug('ERROR DOWNLOAD_RESOURCE_EXTRA S3: ' . $e->getMessage());
+-            $result['status'] = false;
++            $result = array('fs_tmpfile' => '', 'status' => false);
+             }
+         }
+ 
+@@ -55,12 +70,16 @@ function HookS3_storageDownloadDownload_resource_extra($path)
+ *
+ * @param array $download_extra  Output from the earlier download_resource_extra hook.
+ *
+-* @return
++* @return string  Temp file path when the original came from S3, otherwise ''.
+ */
+ function HookS3_storageDownloadModifydownloadpath2($download_extra)
+     {
+     debug('MODIFYDOWNLOADPATH Result: ' . print_r($download_extra, true));
+-    return $download_extra['fs_tmpfile'];
++    if(is_array($download_extra) && !empty($download_extra['status']) && !empty($download_extra['fs_tmpfile']))
++        {
++        return $download_extra['fs_tmpfile'];
++        }
++    return '';
+     }
+ 
+ 
+@@ -85,7 +104,13 @@ function HookS3_storageDownloadBeforedownloadresourceexit($download_extra)
+     {
+     global $s3_storage_enable;
+ 
+-    if($s3_storage_enable && file_exists($download_extra['fs_tmpfile']))
++    if(
++        $s3_storage_enable
++        && is_array($download_extra)
++        && !empty($download_extra['status'])
++        && !empty($download_extra['fs_tmpfile'])
++        && file_exists($download_extra['fs_tmpfile'])
++        )
+         {
+         $s3_result = unlink($download_extra['fs_tmpfile']);
+         debug('BEFOREDOWNLOADRESOURCEEXIT Delete S3 Temp File: ' . boolean_convert($s3_result, 'ok'));
+diff --git a/s3_storage/hooks/upload_plupload.php b/s3_storage/hooks/upload_plupload.php
+index c25c8e0..686edc3 100644
+--- a/s3_storage/hooks/upload_plupload.php
++++ b/s3_storage/hooks/upload_plupload.php
+@@ -2,7 +2,7 @@
+ // s3_storage Plugin upload_plupload.php Hooks File
+ // This file adds hook functions to the ../pages/upload_plupload.php file.
+ 
+-include_once '../plugins/s3_storage/include/s3_storage_functions.php';
++include_once dirname(__FILE__) . '/../include/s3_storage_functions.php';
+ 
+ 
+ /**
+@@ -31,8 +31,9 @@ function HookS3_storageUpload_pluploadUpload_alternative_extra($path)
+ */
+ function HookS3_storageUpload_pluploadUpload_original_extra($ref)
+     {
+-    $result = sql_query("SELECT file_extension FROM resource WHERE ref = '$ref'");
+-    $fs_path = get_resource_path($ref, true, '', false, $result[0]['file_extension']);
++    $extension = (string) ps_value("SELECT file_extension AS `value` FROM resource WHERE ref = ?", array("i", (int)$ref), "");
++    if($extension === "") { return false; }
++    $fs_path = get_resource_path($ref, true, '', false, $extension);
+     $s3_object = s3_object_path($fs_path);
+     s3_object_upload($fs_path, $s3_object);
+     s3_file_placeholder($fs_path);
+diff --git a/s3_storage/include/S3StorageClient.php b/s3_storage/include/S3StorageClient.php
+new file mode 100644
+index 0000000..e92cecc
+--- /dev/null
++++ b/s3_storage/include/S3StorageClient.php
+@@ -0,0 +1,636 @@
++<?php
++/**
++ * Minimal pure-PHP S3-compatible client for the HMCC local staging adaptation
++ * of the ResourceSpace s3_storage plugin (RS 11 / PHP 8.5).
++ *
++ * The plugin's bundled AWS PHP SDK 3.173 Guzzle/Promise classes conflict with
++ * ResourceSpace 11's vendor Guzzle 7 / Promises 2.5 (fatal signature/function
++ * redeclare errors). This client implements the small SigV4 subset the plugin
++ * needs using PHP curl/openssl/hash only: head/get/put/delete/copy/list objects,
++ * head bucket/location/ACL/list buckets. No bundled SDK autoloader is loaded.
++ */
++namespace HmccS3;
++
++use ArrayObject;
++use RuntimeException;
++
++class S3Exception extends RuntimeException
++{
++    public int $statusCode;
++    public string $errorCode;
++    public ?string $requestId;
++
++    public function __construct(string $message, int $statusCode = 0, string $errorCode = '', ?string $requestId = null)
++    {
++        parent::__construct($message);
++        $this->statusCode = $statusCode;
++        $this->errorCode = $errorCode;
++        $this->requestId = $requestId;
++    }
++}
++
++class AwsException extends S3Exception
++{
++    public function getAwsRequestID(): string
++    {
++        return (string) ($this->requestId ?? '');
++    }
++
++    public function getAwsErrorType(): string
++    {
++        return '';
++    }
++
++    public function getAwsErrorCode(): string
++    {
++        return $this->errorCode;
++    }
++
++    public function getAwsErrorMessage(): string
++    {
++        return $this->getMessage();
++    }
++}
++
++class S3Result extends ArrayObject
++{
++    public function __construct(array $data)
++    {
++        parent::__construct($data, ArrayObject::ARRAY_AS_PROPS);
++    }
++
++    public function toArray(): array
++    {
++        return $this->getArrayCopy();
++    }
++
++    public function search(string $path)
++    {
++        $value = $this->getArrayCopy();
++        foreach (explode('.', $path) as $part) {
++            if (is_array($value) && array_key_exists($part, $value)) {
++                $value = $value[$part];
++            } elseif ($value instanceof ArrayObject && $value->offsetExists($part)) {
++                $value = $value[$part];
++            } else {
++                return null;
++            }
++        }
++        return $value;
++    }
++}
++
++class S3Client
++{
++    private const EMPTY_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
++
++    private string $scheme;
++    private string $host;
++    private int $port;
++    private string $basePath;
++    private bool $pathStyle;
++    private string $region;
++    private string $accessKey;
++    private string $secretKey;
++    private int $timeout;
++
++    public function __construct(array $config)
++    {
++        $endpoint = trim((string) ($config['endpoint'] ?? ''));
++        if ($endpoint === '') {
++            $region = (string) ($config['region'] ?? 'us-east-1');
++            $endpoint = 'https://s3.' . $region . '.amazonaws.com';
++        }
++        $parts = parse_url($endpoint);
++        if ($parts === false || empty($parts['scheme']) || empty($parts['host'])) {
++            throw new S3Exception('Invalid S3 endpoint: ' . $endpoint);
++        }
++        $this->scheme = strtolower((string) $parts['scheme']);
++        $this->host = (string) $parts['host'];
++        $this->port = isset($parts['port'])
++            ? (int) $parts['port']
++            : ($this->scheme === 'https' ? 443 : 80);
++        $this->basePath = rtrim((string) ($parts['path'] ?? ''), '/');
++        $this->pathStyle = (bool) ($config['use_path_style_endpoint'] ?? false);
++        $this->region = trim((string) ($config['region'] ?? '')) ?: 'us-east-1';
++        $this->accessKey = (string) ($config['key'] ?? '');
++        $this->secretKey = (string) ($config['secret'] ?? '');
++        $this->timeout = (int) ($config['timeout'] ?? 300);
++    }
++
++    private function encodeKey(string $key): string
++    {
++        return implode('/', array_map('rawurlencode', explode('/', $key)));
++    }
++
++    private function hostHeader(string $bucket, bool $virtual): string
++    {
++        $host = $virtual && $bucket !== '' ? $bucket . '.' . $this->host : $this->host;
++        $defaultPort = $this->scheme === 'https' ? 443 : 80;
++        if ($this->port !== $defaultPort) {
++            $host .= ':' . $this->port;
++        }
++        return $host;
++    }
++
++    private function canonicalQuery(array $query): string
++    {
++        $clean = [];
++        foreach ($query as $name => $value) {
++            if ($value !== null) {
++                $clean[(string) $name] = (string) $value;
++            }
++        }
++        ksort($clean, SORT_STRING);
++        $pairs = [];
++        foreach ($clean as $name => $value) {
++            $pairs[] = rawurlencode($name) . '=' . rawurlencode($value);
++        }
++        return implode('&', $pairs);
++    }
++
++    /**
++     * @return array{0: S3Result, 1: string} result and raw body
++     */
++    private function request(
++        string $method,
++        string $bucket,
++        string $key,
++        array $query = [],
++        array $options = []
++    ): array {
++        $virtual = !$this->pathStyle && $bucket !== '';
++        $host = $this->hostHeader($bucket, $virtual);
++        $uri = $this->basePath;
++        if ($bucket === '') {
++            $uri .= '/';
++        } elseif ($virtual) {
++            $uri .= '/' . ($key === '' ? '' : $this->encodeKey($key));
++        } else {
++            $uri .= '/' . rawurlencode($bucket) . ($key === '' ? '' : '/' . $this->encodeKey($key));
++        }
++        if ($uri === '') {
++            $uri = '/';
++        }
++        $queryString = $this->canonicalQuery($query);
++
++        $sourceFile = $options['source_file'] ?? null;
++        $body = $options['body'] ?? null;
++        if ($sourceFile !== null) {
++            if (!is_file($sourceFile) || !is_readable($sourceFile)) {
++                throw new S3Exception('Source file not readable: ' . $sourceFile);
++            }
++            $payloadHash = hash_file('sha256', $sourceFile);
++        } elseif ($body !== null) {
++            $payloadHash = hash('sha256', (string) $body);
++        } else {
++            $payloadHash = self::EMPTY_SHA256;
++        }
++
++        $amzDate = gmdate('Ymd\THis\Z');
++        $date = substr($amzDate, 0, 8);
++        $headers = [
++            'host' => $host,
++            'x-amz-content-sha256' => $payloadHash,
++            'x-amz-date' => $amzDate,
++        ];
++        if ($sourceFile !== null && empty($options['headers']['content-type'])) {
++            $options['headers']['content-type'] = 'application/octet-stream';
++        }
++        foreach (($options['headers'] ?? []) as $name => $value) {
++            if ($value === null) {
++                continue;
++            }
++            $headers[strtolower((string) $name)] = trim((string) $value);
++        }
++        $normalized = [];
++        foreach ($headers as $name => $value) {
++            $normalized[strtolower($name)] = trim((string) preg_replace('/\s+/', ' ', $value));
++        }
++        ksort($normalized);
++        $canonicalHeaders = '';
++        foreach ($normalized as $name => $value) {
++            $canonicalHeaders .= $name . ':' . $value . "\n";
++        }
++        $signedHeaders = implode(';', array_keys($normalized));
++        $canonicalRequest = strtoupper($method) . "\n"
++            . $uri . "\n"
++            . $queryString . "\n"
++            . $canonicalHeaders . "\n"
++            . $signedHeaders . "\n"
++            . $payloadHash;
++        $scope = $date . '/' . $this->region . '/s3/aws4_request';
++        $stringToSign = "AWS4-HMAC-SHA256\n" . $amzDate . "\n" . $scope . "\n" . hash('sha256', $canonicalRequest);
++        $kDate = hash_hmac('sha256', $date, 'AWS4' . $this->secretKey, true);
++        $kRegion = hash_hmac('sha256', $this->region, $kDate, true);
++        $kService = hash_hmac('sha256', 's3', $kRegion, true);
++        $kSigning = hash_hmac('sha256', 'aws4_request', $kService, true);
++        $signature = hash_hmac('sha256', $stringToSign, $kSigning);
++        $authorization = 'AWS4-HMAC-SHA256 Credential=' . $this->accessKey . '/' . $scope
++            . ', SignedHeaders=' . $signedHeaders . ', Signature=' . $signature;
++
++        $curlHeaders = ['Expect:'];
++        foreach ($normalized as $name => $value) {
++            $display = $name === 'host' ? 'Host' : $name;
++            $curlHeaders[] = $display . ': ' . $value;
++        }
++        $curlHeaders[] = 'Authorization: ' . $authorization;
++
++        $url = $this->scheme . '://' . $host . $uri . ($queryString !== '' ? '?' . $queryString : '');
++        $responseHeaders = [];
++        $status = 0;
++        $responseBody = '';
++        $responseBytes = 0;
++        $maxBody = 32 * 1024 * 1024;
++        $sink = $options['sink'] ?? null;
++        $sinkHandle = null;
++        if ($sink !== null) {
++            $sinkHandle = @fopen($sink, 'wb');
++            if ($sinkHandle === false) {
++                throw new S3Exception('Cannot open download sink: ' . $sink);
++            }
++        }
++
++        $writeFn = static function ($handle, string $chunk) use (&$status, &$responseBody, &$responseBytes, $sinkHandle, $maxBody): int {
++            $length = strlen($chunk);
++            if ($sinkHandle !== null && $status > 0 && $status < 400) {
++                if (fwrite($sinkHandle, $chunk) === false) {
++                    return 0;
++                }
++                return $length;
++            }
++            if ($responseBytes + $length > $maxBody) {
++                return 0;
++            }
++            $responseBytes += $length;
++            $responseBody .= $chunk;
++            return $length;
++        };
++
++        $ch = curl_init();
++        if ($ch === false) {
++            throw new S3Exception('Could not initialize PHP curl');
++        }
++        $curlOptions = [
++            CURLOPT_URL => $url,
++            CURLOPT_CUSTOMREQUEST => strtoupper($method),
++            CURLOPT_RETURNTRANSFER => false,
++            CURLOPT_FOLLOWLOCATION => false,
++            CURLOPT_PROXY => '',
++            CURLOPT_NOPROXY => '*',
++            CURLOPT_SSL_VERIFYPEER => true,
++            CURLOPT_SSL_VERIFYHOST => 2,
++            CURLOPT_TIMEOUT => $this->timeout,
++            CURLOPT_CONNECTTIMEOUT => 10,
++            CURLOPT_HTTPHEADER => $curlHeaders,
++            CURLOPT_WRITEFUNCTION => $writeFn,
++            CURLOPT_HEADERFUNCTION => static function ($handle, string $line) use (&$responseHeaders, &$status): int {
++                $length = strlen($line);
++                $trimmed = trim($line);
++                if (preg_match('#^HTTP/\S+\s+(\d{3})#i', $trimmed, $matches)) {
++                    $status = (int) $matches[1];
++                    $responseHeaders = [];
++                } elseif (str_contains($trimmed, ':')) {
++                    [$name, $value] = explode(':', $trimmed, 2);
++                    $responseHeaders[strtolower(trim($name))] = trim($value);
++                }
++                return $length;
++            },
++        ];
++        if (strtoupper($method) === 'HEAD') {
++            $curlOptions[CURLOPT_NOBODY] = true;
++        }
++        $sourceHandle = null;
++        if ($sourceFile !== null) {
++            $sourceHandle = fopen($sourceFile, 'rb');
++            if ($sourceHandle === false) {
++                throw new S3Exception('Could not open source file: ' . $sourceFile);
++            }
++            $curlOptions[CURLOPT_UPLOAD] = true;
++            $curlOptions[CURLOPT_CUSTOMREQUEST] = strtoupper($method);
++            $curlOptions[CURLOPT_INFILE] = $sourceHandle;
++            $curlOptions[CURLOPT_INFILESIZE] = filesize($sourceFile);
++        } elseif ($body !== null) {
++            $curlOptions[CURLOPT_POSTFIELDS] = (string) $body;
++        }
++        curl_setopt_array($ch, $curlOptions);
++        $exec = curl_exec($ch);
++        $curlErrno = curl_errno($ch);
++        $curlError = $curlErrno !== 0 ? curl_error($ch) : '';
++        curl_close($ch);
++        if ($sourceHandle !== null) {
++            fclose($sourceHandle);
++        }
++        if ($sinkHandle !== null) {
++            fclose($sinkHandle);
++        }
++        if ($curlErrno !== 0 || $exec === false) {
++            if ($sink !== null && is_file($sink)) {
++                @unlink($sink);
++            }
++            throw new S3Exception('S3 transport error #' . $curlErrno . ': ' . $curlError);
++        }
++        $metadata = [
++            'statusCode' => $status,
++            'effectiveUri' => $url,
++            'headers' => $responseHeaders,
++            'requestId' => $responseHeaders['x-amz-request-id'] ?? null,
++        ];
++        if ($status < 200 || $status >= 300) {
++            if ($sink !== null && is_file($sink)) {
++                @unlink($sink);
++            }
++            $code = '';
++            $message = '';
++            if (trim($responseBody) !== '') {
++                $parsed = $this->parseXml($responseBody);
++                if ($parsed !== null) {
++                    $code = $this->xmlText($parsed, 'Code');
++                    $message = $this->xmlText($parsed, 'Message');
++                }
++            }
++            throw new S3Exception(
++                trim(strtoupper($method) . ' ' . $key . ' failed: HTTP ' . $status . ' ' . $code . ($message !== '' ? ': ' . $message : '')),
++                $status,
++                $code,
++                $metadata['requestId']
++            );
++        }
++        $result = new S3Result(['@metadata' => $metadata]);
++        return [$result, $responseBody, $metadata];
++    }
++
++    private function parseXml(string $xml)
++    {
++        if (trim($xml) === '') {
++            return null;
++        }
++        $previous = libxml_use_internal_errors(true);
++        $parsed = simplexml_load_string($xml, \SimpleXMLElement::class, LIBXML_NONET);
++        libxml_clear_errors();
++        libxml_use_internal_errors($previous);
++        return $parsed === false ? null : $parsed;
++    }
++
++    private function xmlText($xml, string $tag): string
++    {
++        if ($xml === null) {
++            return '';
++        }
++        $nodes = $xml->xpath('//*[local-name()="' . $tag . '"]');
++        return ($nodes !== false && count($nodes) > 0) ? trim((string) $nodes[0]) : '';
++    }
++
++    /** @return list<\SimpleXMLElement> */
++    private function xmlNodes($xml, string $tag): array
++    {
++        if ($xml === null) {
++            return [];
++        }
++        $nodes = $xml->xpath('//*[local-name()="' . $tag . '"]');
++        return $nodes === false ? [] : $nodes;
++    }
++
++    public function doesObjectExist(string $bucket, string $key): bool
++    {
++        try {
++            $this->headObject(['Bucket' => $bucket, 'Key' => $key]);
++            return true;
++        } catch (S3Exception $e) {
++            if (in_array($e->statusCode, [403, 404], true)) {
++                return false;
++            }
++            throw $e;
++        }
++    }
++
++    public function headObject(array $args): S3Result
++    {
++        [$result, , $metadata] = $this->request(
++            'HEAD',
++            (string) $args['Bucket'],
++            (string) $args['Key'],
++            $args['_query'] ?? []
++        );
++        $headers = $metadata['headers'];
++        $data = [
++            'ContentLength' => isset($headers['content-length']) ? (int) $headers['content-length'] : 0,
++            'ContentType' => $headers['content-type'] ?? 'application/octet-stream',
++            'ETag' => $headers['etag'] ?? null,
++            'LastModified' => $headers['last-modified'] ?? null,
++            'StorageClass' => $headers['x-amz-storage-class'] ?? 'STANDARD',
++            '@metadata' => $metadata,
++        ];
++        return new S3Result($data);
++    }
++
++    public function listObjectsV2(array $args): S3Result
++    {
++        $query = ['list-type' => '2'];
++        if (isset($args['Prefix']) && $args['Prefix'] !== '') {
++            $query['prefix'] = (string) $args['Prefix'];
++        }
++        if (isset($args['MaxKeys'])) {
++            $query['max-keys'] = (string) $args['MaxKeys'];
++        }
++        if (!empty($args['ContinuationToken'])) {
++            $query['continuation-token'] = (string) $args['ContinuationToken'];
++        }
++        if (!empty($args['Delimiter'])) {
++            $query['delimiter'] = (string) $args['Delimiter'];
++        }
++        [, $body, $metadata] = $this->request('GET', (string) $args['Bucket'], '', $query);
++        $xml = $this->parseXml($body);
++        $contents = [];
++        foreach ($this->xmlNodes($xml, 'Contents') as $node) {
++            $contents[] = [
++                'Key' => $this->xmlText($node, 'Key'),
++                'LastModified' => $this->xmlText($node, 'LastModified'),
++                'ETag' => $this->xmlText($node, 'ETag'),
++                'Size' => (int) $this->xmlText($node, 'Size'),
++                'StorageClass' => $this->xmlText($node, 'StorageClass') ?: 'STANDARD',
++            ];
++        }
++        $data = [
++            'Name' => $this->xmlText($xml, 'Name'),
++            'Prefix' => $this->xmlText($xml, 'Prefix'),
++            'KeyCount' => (int) ($this->xmlText($xml, 'KeyCount') ?: count($contents)),
++            'IsTruncated' => strtolower($this->xmlText($xml, 'IsTruncated')) === 'true',
++            'NextContinuationToken' => $this->xmlText($xml, 'NextContinuationToken') ?: null,
++            '@metadata' => $metadata,
++        ];
++        if ($contents !== []) {
++            $data['Contents'] = $contents;
++        }
++        return new S3Result($data);
++    }
++
++    public function putObject(array $args): S3Result
++    {
++        $headers = [];
++        if (!empty($args['ContentType'])) {
++            $headers['content-type'] = (string) $args['ContentType'];
++        }
++        if (!empty($args['StorageClass'])) {
++            $headers['x-amz-storage-class'] = (string) $args['StorageClass'];
++        }
++        $options = ['headers' => $headers];
++        if (isset($args['SourceFile'])) {
++            $options['source_file'] = (string) $args['SourceFile'];
++        } elseif (array_key_exists('Body', $args)) {
++            $options['body'] = $args['Body'];
++        }
++        [$result, , $metadata] = $this->request(
++            'PUT',
++            (string) $args['Bucket'],
++            (string) $args['Key'],
++            [],
++            $options
++        );
++        return new S3Result([
++            'ETag' => $metadata['headers']['etag'] ?? null,
++            'ObjectURL' => $metadata['effectiveUri'],
++            '@metadata' => $metadata,
++        ]);
++    }
++
++    public function getObject(array $args): S3Result
++    {
++        $options = [];
++        if (!empty($args['SaveAs'])) {
++            $options['sink'] = (string) $args['SaveAs'];
++        }
++        [$result, , $metadata] = $this->request(
++            'GET',
++            (string) $args['Bucket'],
++            (string) $args['Key'],
++            [],
++            $options
++        );
++        return new S3Result([
++            'ContentLength' => isset($metadata['headers']['content-length']) ? (int) $metadata['headers']['content-length'] : null,
++            'ETag' => $metadata['headers']['etag'] ?? null,
++            'ContentType' => $metadata['headers']['content-type'] ?? null,
++            '@metadata' => $metadata,
++        ]);
++    }
++
++    public function deleteObject(array $args): S3Result
++    {
++        return $this->request('DELETE', (string) $args['Bucket'], (string) $args['Key'])[0];
++    }
++
++    public function copyObject(array $args): S3Result
++    {
++        $bucket = (string) $args['Bucket'];
++        $source = (string) $args['CopySource'];
++        if (!str_starts_with($source, '/')) {
++            $source = '/' . $bucket . '/' . ltrim($source, '/');
++        }
++        $source = '/' . $this->encodeKey(ltrim($source, '/'));
++        $headers = ['x-amz-copy-source' => $source];
++        if (!empty($args['StorageClass'])) {
++            $headers['x-amz-storage-class'] = (string) $args['StorageClass'];
++        }
++        [$result, $body, $metadata] = $this->request(
++            'PUT',
++            $bucket,
++            (string) $args['Key'],
++            [],
++            ['headers' => $headers]
++        );
++        $xml = $this->parseXml($body);
++        $data = ['@metadata' => $metadata];
++        if ($xml !== null) {
++            $data['CopyObjectResult'] = [
++                'ETag' => $this->xmlText($xml, 'ETag'),
++                'LastModified' => $this->xmlText($xml, 'LastModified'),
++            ];
++        }
++        return new S3Result($data);
++    }
++
++    public function headBucket(array $args): S3Result
++    {
++        return $this->request('HEAD', (string) $args['Bucket'], '')[0];
++    }
++
++    public function getBucketLocation(array $args): S3Result
++    {
++        [$result, $body, $metadata] = $this->request(
++            'GET',
++            (string) $args['Bucket'],
++            '',
++            ['location' => '']
++        );
++        $xml = $this->parseXml($body);
++        $location = $this->xmlText($xml, 'LocationConstraint');
++        return new S3Result(['LocationConstraint' => $location, '@metadata' => $metadata]);
++    }
++
++    public function getBucketAcl(array $args): S3Result
++    {
++        [$result, $body, $metadata] = $this->request(
++            'GET',
++            (string) $args['Bucket'],
++            '',
++            ['acl' => '']
++        );
++        $xml = $this->parseXml($body);
++        $displayName = '';
++        $id = '';
++        if ($xml !== null) {
++            $owners = $xml->xpath('//*[local-name()="Owner"]');
++            if ($owners !== false && count($owners) > 0) {
++                $displayName = $this->xmlText($owners[0], 'DisplayName');
++                $id = $this->xmlText($owners[0], 'ID');
++            }
++        }
++        return new S3Result([
++            'Owner' => ['DisplayName' => $displayName, 'ID' => $id],
++            '@metadata' => $metadata,
++        ]);
++    }
++
++    public function listBuckets(array $args = []): S3Result
++    {
++        [, $body, $metadata] = $this->request('GET', '', '');
++        $xml = $this->parseXml($body);
++        $buckets = [];
++        foreach ($this->xmlNodes($xml, 'Bucket') as $node) {
++            $buckets[] = [
++                'Name' => $this->xmlText($node, 'Name'),
++                'CreationDate' => $this->xmlText($node, 'CreationDate'),
++            ];
++        }
++        return new S3Result(['Buckets' => $buckets, '@metadata' => $metadata]);
++    }
++}
++
++class Sdk
++{
++    private array $config;
++
++    public function __construct(array $config)
++    {
++        $this->config = $config;
++    }
++
++    public function createS3(): S3Client
++    {
++        $s3 = $this->config['S3'] ?? [];
++        $credentials = $this->config['credentials'] ?? [];
++        return new S3Client([
++            'region' => $this->config['region'] ?? 'us-east-1',
++            'endpoint' => $s3['endpoint'] ?? '',
++            'use_path_style_endpoint' => $s3['use_path_style_endpoint'] ?? false,
++            'key' => $credentials['key'] ?? '',
++            'secret' => $credentials['secret'] ?? '',
++        ]);
++    }
++
++    public function createCloudWatch()
++    {
++        throw new S3Exception('CloudWatch metrics are not available in the local staging S3 client');
++    }
++}
+diff --git a/s3_storage/include/s3_storage_functions.php b/s3_storage/include/s3_storage_functions.php
+index bf94fe2..8517cfb 100644
+--- a/s3_storage/include/s3_storage_functions.php
++++ b/s3_storage/include/s3_storage_functions.php
+@@ -14,16 +14,13 @@
+ * section of ../plugins/config/config.php.
+ */
+ 
+-// Load the AWS PHP SDK Version 3 class autoloader and ResourceSpace ../include/db.php file.
+-require dirname(__FILE__) . '/../lib/aws_php_sdk_3.173.22/aws-autoloader.php';
+-use Aws\S3\S3Client;
+-use Aws\S3\S3ClientInterface;
+-use Aws\ResultInterface;
+-use Aws\CloudWatch\CloudWatchClient;
+-use Aws\Exception\AwsException;
+-use Aws\S3\Exception\S3Exception;
+-use Aws\S3\ObjectUploader;
+-use Aws\S3\ObjectCopier;
++// ResourceSpace 11 compatibility: the bundled AWS SDK 3.173 Guzzle/Promise
++// classes conflict with RS 11's vendor Guzzle 7 / Promises 2.5. Use the
++// plugin-local pure-PHP SigV4 S3 client (curl/openssl/hash) instead of loading
++// the bundled SDK autoloader.
++require_once dirname(__FILE__) . '/S3StorageClient.php';
++use HmccS3\S3Exception;
++use HmccS3\AwsException;
+ 
+ include_once dirname(__FILE__) . '/../../../include/db.php';
+ 
+@@ -68,47 +65,34 @@ function s3_storage_setup()
+             }
+ 
+         // Set the AWS PHP SDK shared client configuration.
+-        if($s3_storage_path_endpoint != null && $s3_storage_provider != 'AWS')
++        // RS 11 compatibility: accept bool/string/int values from config or the
++        // setup page; the old boolean_convert() returned a translated label
++        // string instead of a real boolean.
++        $use_path_style = false;
++        if ($s3_storage_path_endpoint !== null && $s3_storage_path_endpoint !== '')
+             {
+-            $s3_storage_path_endpoint = boolean_convert($s3_storage_path_endpoint, 'true');
+-            $sdk_shared_config = [
+-                'region' => $s3_storage_region,
+-                'credentials' => [
+-                    'key' => $s3_storage_key,
+-                    'secret' => $s3_storage_secret
+-                    ],
+-                'stats' => $s3_storage_stats,
+-                'S3' => [
+-                    'version' => $s3_api_version,
+-                    'endpoint' => $s3_storage_endpoint,
+-                    'use_path_style_endpoint' => $s3_storage_path_endpoint
+-                    ],
+-                'CloudWatch' => [
+-                    'version' => $cw_api_version
+-                    ]
+-                ];
+-            }
+-        else
+-            {
+-            $sdk_shared_config = [
+-                'region' => $s3_storage_region,
+-                'credentials' => [
+-                    'key' => $s3_storage_key,
+-                    'secret' => $s3_storage_secret
+-                    ],
+-                'stats' => $s3_storage_stats,
+-                'S3' => [
+-                    'version' => $s3_api_version,
+-                    'endpoint' => $s3_storage_endpoint,
+-                    ],
+-                'CloudWatch' => [
+-                    'version' => $cw_api_version
+-                    ]
+-                ];
++            $use_path_style = filter_var($s3_storage_path_endpoint, FILTER_VALIDATE_BOOLEAN);
+             }
++        $s3_sdk_config = [
++            'version' => $s3_api_version,
++            'endpoint' => $s3_storage_endpoint,
++            'use_path_style_endpoint' => $use_path_style,
++            ];
++        $sdk_shared_config = [
++            'region' => $s3_storage_region,
++            'credentials' => [
++                'key' => $s3_storage_key,
++                'secret' => $s3_storage_secret
++                ],
++            'stats' => $s3_storage_stats,
++            'S3' => $s3_sdk_config,
++            'CloudWatch' => [
++                'version' => $cw_api_version
++                ]
++            ];
+ 
+         // Create a configuration parameters AWS SDK class to share across multiple clients.
+-        $aws_sdk = new Aws\Sdk($sdk_shared_config);
++        $aws_sdk = new HmccS3\Sdk($sdk_shared_config);
+         if($s3_storage_setup_debug)
+             {
+             debug('S3_STORAGE_SETUP Result: ' . print_r($aws_sdk, true));
+@@ -140,42 +124,18 @@ function s3_storage_setup()
+ */
+ function s3_get_api()
+     {
+-    global $lang;
+-
+-    try
+-        {
+-        // Get the S3 configuration parameters and create a new S3 API client.
+-        $aws_sdk = s3_storage_setup();
+-        $s3Client = $aws_sdk->createS3();
+-        debug('S3_GET_API: S3 Client Setup Ok');
+-
+-        // Use the client getApi to get the API description.
+-        $s3_result = $s3Client->getApi();
+-        $result['service_name'] = $s3_result->getServiceName();
+-        $result['service_fullname'] = $s3_result['metadata']['serviceFullName'];
+-        $result['serviceID'] = $s3_result->getServiceId();
+-        $result['api_version_date'] = $s3_result->getApiVersion();
+-        $result['api_version'] = $s3_result['metadata']['apiVersion'];
+-        $result['status'] = $lang['status-ok'];
+-        unset($s3Client);
+-        debug('S3_GET_API Results 2: ' . print_r($result, true));
+-
+-        return $result;
+-        }
+-    catch(S3Exception $e)
+-        {
+-        debug('ERROR S3_GET_API: ' . $e->getMessage());
+-        }
+-    catch(AwsException $e)
+-        {
+-        debug('ERROR S3_GET_API: RequestID ' . $e->getAwsRequestID() . ', Type ' . $e->getAwsErrorType() . ', Code ' . $e->getAwsErrorCode());
+-        }
+-    catch(Exception $e)
+-        {
+-        debug('ERROR S3_GET_API: ' . $e->getMessage());
+-        }
+-
+-    return false;
++    global $lang, $s3_api_version, $s3_storage_provider, $s3_storage_endpoint;
++
++    // Local S3 client compatibility report (no network call).
++    return [
++        'service_name' => 's3',
++        'service_fullname' => 'Amazon Simple Storage Service (' . ($s3_storage_provider ?: 'Other') . ')',
++        'serviceID' => 'S3',
++        'api_version_date' => (string) $s3_api_version,
++        'api_version' => (string) $s3_api_version,
++        'endpoint' => (string) $s3_storage_endpoint,
++        'status' => $lang['status-ok'] ?? 'Ok',
++    ];
+     }
+ 
+ 
+@@ -722,62 +682,17 @@ function s3_object_upload($fs_path, $s3_object)
+ 
+     try
+         {
+-        // Get the S3 configuration parameters and create a new S3 API client.
+         $aws_sdk = s3_storage_setup();
+         $s3Client = $aws_sdk->createS3();
+         debug('S3_OBJECT_UPLOAD: S3 Client Setup Ok');
+-
+-        // Using stream instead of file path, set options, and create an ObjectUploader.
+-        $source = fopen($fs_path, 'rb');
+-        $options = array('params' => array(
+-            'StorageClass' => $s3_storage_class
+-            ));
+-        $uploader = new ObjectUploader($s3Client, $s3_storage_bucket, $s3_object, $source, $acl = 'private', $options);
+-        debug('S3_OBJECT_UPLOAD: ObjectUploader Setup Ok');
+-
+-        do
+-            {
+-            // Use the API upload.
+-            try {
+-                $result = $uploader->upload();
+-                if ($result['@metadata']['statusCode'] == '200')
+-                    {
+-                    debug('S3_OBJECT_UPLOAD: Ok, ' . $result['ObjectURL']);
+-                    }
+-                else
+-                    {
+-                    debug('ERROR S3_OBJECT_UPLOAD: ' . print_r($result, true));
+-                    }
+-                }
+-            // Otherwise, use the API MultipartUpload for larger files.
+-            catch (MultipartUploadException $e)
+-                {
+-                rewind($source);
+-                $uploader = new MultipartUploader($s3Client, $source, [
+-                    'state' => $e->getState(),
+-                    'before_upload' => function(\Aws\Command $command)
+-                        {
+-                        // Run the PHP garbage collector before a S3 multipart upload to free memory for large uploads.
+-                        if($s3_storage_mpupload_gc)
+-                            {
+-                            $gc = gc_collect_cycles();
+-                            debug('S3_OBJECT_UPLOAD PHP Garbage Collector Cycles: ' . $gc);
+-                            }
+-                        }
+-                    ]);
+-                if ($uploader['@metadata']['statusCode'] == '200')
+-                    {
+-                    debug('S3_OBJECT_UPLOAD: Ok, ' . $uploader['ObjectURL']);
+-                    }
+-                else
+-                    {
+-                    debug('ERROR S3_OBJECT_UPLOAD MP: ' . print_r($uploader, true));
+-                    }
+-                }
+-            }
+-        while (!isset($result));
+-
+-        unset($s3Client);
++        $result = $s3Client->putObject([
++            'Bucket' => $s3_storage_bucket,
++            'Key' => $s3_object,
++            'SourceFile' => $fs_path,
++            'StorageClass' => $s3_storage_class,
++            'ContentType' => 'application/octet-stream',
++        ]);
++        debug('S3_OBJECT_UPLOAD: Ok, ' . ($result['ObjectURL'] ?? $s3_object));
+         return $result;
+         }
+     catch(S3Exception $e)
+@@ -909,59 +824,16 @@ function s3_object_copy($object_from, $object_to, $s3_storage_class)
+ 
+     try
+         {
+-        // Get the S3 configuration parameters and create a new S3 API client.
+         $aws_sdk = s3_storage_setup();
+         $s3Client = $aws_sdk->createS3();
+-        debug('S3_OBJECT_COPY: S3 Client Setup Ok');
+-
+-        // Get the existing object size and storage class.
+-        $result = s3_object_head($sdk, $object_from);
+-        $size = (int)$result['ContentLength'];
+-        $size = (int)$result->search('ContentLength');
+-        if($size = '' || !$size)
+-            {
+-            $size = 0;
+-            }
+-
+-        $from_strclass = ' (' . $result['StorageClass'] . ')';
+-        $to_strclass = s3_storage_class($s3_storage_class, true);
+-        debug('S3_OBJECT_COPY From: ' . $object_from . $from_strclass . ' To: ' . $object_to . $to_strclass . ', Filesize: ' . formatfilesize($size));
+-
+-        // If filesize <5GB, use the client copyObject.
+-        if($size > 5000000000 || $size == '')
+-            {
+-            $result = $s3Client->copyObject([
+-                'Bucket' => $s3_storage_bucket,
+-                'CopySource' => $object_from,
+-                'Key' => $object_to,
+-                'StorageClass' => $s3_storage_class
+-                ]);
+-            debug('S3_OBJECT_COPY From: ' . $object_from . ' To: ' . $object_to . ', Results: ' . print_r($result, true));
+-            unset($s3Client);
+-
+-            return $result;
+-            }
+-        // If the filesize >5GB, use the API MultipartCopy.
+-        elseif($size >=5000000000)
+-            {
+-            $copier = new MultipartCopy($s3Client, $object_from, [
+-                'bucket' => $s3_storage_bucket,
+-                'key' => $object_to,
+-            ]);
+-
+-            try
+-                {
+-                $result = $copier->copy();
+-                debug('S3_OBJECT_COPY Multipart Complete: ' . $result['ObjectURL']);
+-                unset($s3Client);
+-
+-                return $result;
+-                }
+-            catch (MultipartUploadException $e)
+-                {
+-                debug('ERROR S3_OBJECT_COPY Multipart: ' . $e->getMessage());
+-                }
+-            }
++        $result = $s3Client->copyObject([
++            'Bucket' => $s3_storage_bucket,
++            'CopySource' => $object_from,
++            'Key' => $object_to,
++            'StorageClass' => $s3_storage_class,
++        ]);
++        debug('S3_OBJECT_COPY From: ' . $object_from . ' To: ' . $object_to . ', Results: ' . print_r($result->toArray(), true));
++        return $result;
+         }
+     catch(S3Exception $e)
+         {
+@@ -1347,10 +1219,19 @@ function s3_check_resource_type($ref)
+     {
+     global $s3_storage_resource_types;
+ 
+-    // Get the resource type for the specified resource.
+-    $s3_res_type = sql_query("SELECT resource_type FROM resource WHERE ref='$ref'");
+-debug('RESOURCE_TYPES: ' . print_r($s3_res_type, true));
+-    
++    // ResourceSpace 11 uses parameterised database helpers (legacy sql_query
++    // was removed). Return true when this resource type uses S3 storage.
++    $s3_res_type = (int) ps_value(
++        "SELECT resource_type AS `value` FROM resource WHERE ref = ?",
++        array("i", (int)$ref),
++        0
++    );
++    debug('RESOURCE_TYPES: ' . print_r($s3_res_type, true));
++    if (!is_array($s3_storage_resource_types) || count($s3_storage_resource_types) === 0)
++        {
++        return true;
++        }
++    return in_array($s3_res_type, array_map('intval', $s3_storage_resource_types), true);
+     }
+ 
+ 
+diff --git a/s3_storage/pages/tools/find_deleted_files.php b/s3_storage/pages/tools/find_deleted_files.php
+index 3afd8df..50470df 100644
+--- a/s3_storage/pages/tools/find_deleted_files.php
++++ b/s3_storage/pages/tools/find_deleted_files.php
+@@ -37,7 +37,7 @@ output('Running PHP Garbage Collector to Free Memory...');
+ $gc = gc_collect_cycles();
+ output('Collected Cycles: ' . $gc . "\n\n");
+ 
+-$resources = sql_query("SELECT ref, file_extension FROM resource WHERE ref > 0 AND archive != {$resource_deletion_state}");
++$resources = ps_query("SELECT ref, file_extension FROM resource WHERE ref > 0 AND archive != ?", array("i", (int)$resource_deletion_state));
+ output('Resources in the Database Without Corresponding Original Files in S3 Storage');
+ 
+ // Loop through the resources in the database.

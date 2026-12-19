@@ -1,0 +1,197 @@
+# HMCC FILM DAM local S3 staging-prep stack (MinIO + ResourceSpace 11 + hmcc-worker)
+#
+# This stack is a disposable local harness for dry-running deploy/STORAGE_GATE.md
+# Steps A/B/C/D/E/W1-like/F against S3-compatible MinIO. It is NOT real Wasabi,
+# DO Block Storage, Backblaze B2 or Cloudflare staging evidence: every real
+# staging gate row in deploy/STORAGE_GATE.md remains PENDING.
+#
+# Run via ./deploy/staging/bootstrap.sh (from hmcc-workspace) so generated/.env,
+# the ResourceSpace config and the adapted s3_storage plugin are prepared first.
+# This project (`hmcc-staging`) uses its own containers, volumes, DB and ports
+# and never touches the resourcespace11 demo stack on port 8082.
+name: hmcc-staging
+
+services:
+  db:
+    image: mariadb:10.11
+    container_name: hmcc-staging-db
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${STAGING_DB_ROOT_PASSWORD:?run bootstrap.sh to generate .env}
+      MYSQL_DATABASE: ${STAGING_DB_NAME:-hmcc_staging}
+      MYSQL_USER: ${STAGING_DB_USER:-hmcc_staging}
+      MYSQL_PASSWORD: ${STAGING_DB_PASSWORD:?run bootstrap.sh to generate .env}
+    volumes:
+      - staging_db_data:/var/lib/mysql
+    networks:
+      - staging
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 30s
+
+  minio:
+    image: ${STAGING_MINIO_IMAGE:-pgsty/minio:RELEASE.2026-08-04T00-00-00Z}
+    container_name: hmcc-staging-minio
+    restart: unless-stopped
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${STAGING_MINIO_ROOT_USER:?run bootstrap.sh to generate .env}
+      MINIO_ROOT_PASSWORD: ${STAGING_MINIO_ROOT_PASSWORD:?run bootstrap.sh to generate .env}
+    ports:
+      - "127.0.0.1:${STAGING_MINIO_API_PORT:-19000}:9000"
+      - "127.0.0.1:${STAGING_MINIO_CONSOLE_PORT:-19001}:9001"
+    volumes:
+      - staging_minio_data:/data
+    networks:
+      - staging
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "mc alias set local http://127.0.0.1:9000 \"$${MINIO_ROOT_USER}\" \"$${MINIO_ROOT_PASSWORD}\" >/dev/null 2>&1 && mc ready local >/dev/null 2>&1",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 10s
+
+  # One-shot bucket/user/policy provisioning (idempotent). Uses the mc binary
+  # bundled in the pinned MinIO image so no extra client image/tag is needed.
+  minio-init:
+    image: ${STAGING_MINIO_IMAGE:-pgsty/minio:RELEASE.2026-08-04T00-00-00Z}
+    container_name: hmcc-staging-minio-init
+    entrypoint: ["/bin/sh", "/init.sh"]
+    restart: "no"
+    environment:
+      MINIO_ROOT_USER: ${STAGING_MINIO_ROOT_USER:?run bootstrap.sh to generate .env}
+      MINIO_ROOT_PASSWORD: ${STAGING_MINIO_ROOT_PASSWORD:?run bootstrap.sh to generate .env}
+      STAGING_S3_BUCKET: ${STAGING_S3_BUCKET:-hmcc-staging-originals}
+      STAGING_S3_APP_ACCESS_KEY: ${STAGING_S3_APP_ACCESS_KEY:?run bootstrap.sh to generate .env}
+      STAGING_S3_APP_SECRET_KEY: ${STAGING_S3_APP_SECRET_KEY:?run bootstrap.sh to generate .env}
+      STAGING_S3_WORKER_ACCESS_KEY: ${STAGING_S3_WORKER_ACCESS_KEY:?run bootstrap.sh to generate .env}
+      STAGING_S3_WORKER_SECRET_KEY: ${STAGING_S3_WORKER_SECRET_KEY:?run bootstrap.sh to generate .env}
+    volumes:
+      - ./minio/init.sh:/init.sh:ro
+      - ./minio/policies:/policies:ro
+    depends_on:
+      minio:
+        condition: service_healthy
+    networks:
+      - staging
+
+  resourcespace:
+    image: ${STAGING_RS_IMAGE:-davidloe/resourcespace:11.0}
+    container_name: hmcc-staging-resourcespace
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${STAGING_APP_PORT:-8083}:80"
+    environment:
+      # Read by generated/plugins/s3_storage/config/config.php (local staging only;
+      # never real cloud credentials).
+      HMCC_STAGING_S3_PROVIDER: Other
+      HMCC_STAGING_S3_ENDPOINT: ${STAGING_S3_ENDPOINT:-http://minio:9000}
+      HMCC_STAGING_S3_REGION: ${STAGING_S3_REGION:-us-east-1}
+      HMCC_STAGING_S3_BUCKET: ${STAGING_S3_BUCKET:-hmcc-staging-originals}
+      HMCC_STAGING_S3_APP_ACCESS_KEY: ${STAGING_S3_APP_ACCESS_KEY:?run bootstrap.sh to generate .env}
+      HMCC_STAGING_S3_APP_SECRET_KEY: ${STAGING_S3_APP_SECRET_KEY:?run bootstrap.sh to generate .env}
+    volumes:
+      # Local filestore volume = previews/renditions + zero-byte original
+      # placeholders (local stand-in for the DO block preview volume).
+      - staging_rs_filestore:/var/www/resourcespace/filestore
+      # Generated config.php lives on the host (created 0-byte for setup.php).
+      - ./generated/resourcespace-config.php:/var/www/resourcespace/include/config.php
+      # Repo plugin mounted read-only; adapted community s3_storage plugin is
+      # generated locally into gitignored generated/plugins (SDK not committed).
+      - ../../plugin/hmcc_workspace:/var/www/resourcespace/plugins/hmcc_workspace:ro
+      - ./generated/plugins/s3_storage:/var/www/resourcespace/plugins/s3_storage:ro
+      # Validator + staging helper PHP scripts used by smoke.sh.
+      - ../scripts:/opt/hmcc-deploy-scripts:ro
+      - ./scripts:/opt/hmcc-staging:ro
+    depends_on:
+      db:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    networks:
+      - staging
+
+  hmcc-worker:
+    image: ${STAGING_WORKER_IMAGE:-hmcc-worker:staging}
+    build:
+      context: ../../worker
+      dockerfile: Dockerfile
+    container_name: hmcc-staging-hmcc-worker
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+      TMPDIR: /scratch
+      HMCC_DB_HOST: db
+      HMCC_DB_PORT: "3306"
+      HMCC_DB_NAME: ${STAGING_DB_NAME:-hmcc_staging}
+      HMCC_DB_USER: ${STAGING_DB_USER:-hmcc_staging}
+      HMCC_DB_PASSWORD: ${STAGING_DB_PASSWORD:?run bootstrap.sh to generate .env}
+      HMCC_FILESTORE_PATH: /var/www/resourcespace/filestore
+      HMCC_FILESTORE_SCRAMBLE_KEY: ${STAGING_RS_SCRAMBLE_KEY:?run bootstrap.sh to generate .env}
+      HMCC_FILESTORE_EVENSPREAD: ${STAGING_RS_EVENSPREAD:-true}
+      HMCC_S3_ENDPOINT: ${STAGING_S3_ENDPOINT:-http://minio:9000}
+      HMCC_S3_REGION: ${STAGING_S3_REGION:-us-east-1}
+      HMCC_S3_ADDRESSING_STYLE: ${STAGING_S3_ADDRESSING_STYLE:-path}
+      HMCC_S3_BUCKET: ${STAGING_S3_BUCKET:-hmcc-staging-originals}
+      HMCC_S3_ACCESS_KEY: ${STAGING_S3_WORKER_ACCESS_KEY:?run bootstrap.sh to generate .env}
+      HMCC_S3_SECRET_KEY: ${STAGING_S3_WORKER_SECRET_KEY:?run bootstrap.sh to generate .env}
+      # Empty matches the s3_storage plugin key layout (filestore-relative
+      # scrambled path, no original/ prefix).
+      HMCC_S3_PREFIX: ""
+      HMCC_WORKER_POLL_SECONDS: ${HMCC_WORKER_POLL_SECONDS:-2}
+      HMCC_RETRY_BACKOFF_SECONDS: ${HMCC_RETRY_BACKOFF_SECONDS:-60,300,1800}
+      HMCC_JOB_STALE_SECONDS: ${HMCC_JOB_STALE_SECONDS:-1800}
+      HMCC_JOB_TIMEOUT_S: ${HMCC_JOB_TIMEOUT_S:-900}
+      HMCC_MAX_ORIGINAL_BYTES: ${HMCC_MAX_ORIGINAL_BYTES:-0}
+      # Local sidecars/Ollama are not started by the storage smoke; values stay
+      # on private compose service names for later media-analysis experiments.
+      HMCC_CLIP_URL: ${HMCC_CLIP_URL:-http://clip:8000}
+      HMCC_FACES_URL: ${HMCC_FACES_URL:-http://faces:8001}
+      HMCC_OLLAMA_URL: ${HMCC_OLLAMA_URL:-http://ollama:11434}
+      HMCC_OLLAMA_ALLOWED_HOSTS: ${HMCC_OLLAMA_ALLOWED_HOSTS:-ollama}
+      HMCC_ACTION_MODEL: ${HMCC_ACTION_MODEL:-}
+    volumes:
+      # W1-like co-located prototype: read-only local preview mount. The real
+      # two-droplet topology and W1-W4 decision remain PENDING in STORAGE_GATE.md.
+      - staging_rs_filestore:/var/www/resourcespace/filestore:ro
+      - staging_worker_scratch:/scratch
+    depends_on:
+      db:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    networks:
+      - staging
+
+volumes:
+  staging_db_data:
+    name: hmcc_staging_db_data
+  staging_minio_data:
+    name: hmcc_staging_minio_data
+  staging_rs_filestore:
+    name: hmcc_staging_rs_filestore
+  staging_worker_scratch:
+    name: hmcc_staging_worker_scratch
+
+networks:
+  staging:
+    name: hmcc-staging-internal
+    driver: bridge

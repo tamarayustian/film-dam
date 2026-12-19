@@ -9,6 +9,13 @@ ResourceSpace 11 one-stop DAM:
 - `config.snippet.php` — config-only top-nav entry linking to the modern
   workspace (`/plugins/hmcc_workspace/pages/index.php`, title
   `FILM Workspace`).
+- `staging/` — local MinIO + ResourceSpace 11 + hmcc-worker staging-prep
+  harness for dry-running Steps A/B/C/D/E-like/F of `STORAGE_GATE.md` on
+  loopback ports (project `hmcc-staging`, app port 8083), with the adapted
+  community `s3_storage` plugin patch. **Local MinIO only: it is not real
+  Wasabi/DO/B2/Cloudflare evidence and does not satisfy the production gate
+  (all real staging rows remain PENDING).** See
+  [`staging/README.md`](staging/README.md).
 
 The comprehensive operational procedures (installation, upgrade, backups,
 restore drills, monitoring, secrets rotation, incident recovery, rollback and
@@ -144,9 +151,14 @@ Key compose properties:
   S3 credentials must be read-only Wasabi keys for the originals bucket. The
   compose file's local filestore bind mount does not make the app droplet's
   single-attach block volume available on a separate worker droplet; see the
-  placement gate above.
+  placement gate above. The local MinIO harness co-locates the worker with the app
+  filestore read-only as a W1-like prototype only and does not satisfy Step E.
 - **Worker env only.** The Python worker reads `HMCC_*` environment variables
-  defined in this compose overlay (DB/filestore/S3, CLI `HMCC_CLIP_*`,
+  defined in this compose overlay (DB/filestore/S3 including `HMCC_S3_REGION`
+  default `us-east-1` and `HMCC_S3_ADDRESSING_STYLE` default `path` —
+  `path`/`virtual`/`auto`; `HMCC_S3_PREFIX` defaults empty to match the
+  `s3_storage` plugin filestore-relative scrambled key layout, set only if the
+  bucket actually uses a prefix, CLI `HMCC_CLIP_*`,
   `HMCC_FACES_*`, `HMCC_OLLAMA_*`, `HMCC_ACTION_*`, `HMCC_DUP_*`/QC/face
   thresholds, `HMCC_WORKER_POLL_SECONDS`, `HMCC_RETRY_BACKOFF_SECONDS`,
   `HMCC_JOB_STALE_SECONDS` default 1800, `HMCC_JOB_TIMEOUT_S` default 900,
@@ -208,7 +220,11 @@ Before pointing production at the final 12 TB originals bucket:
 2. Validate/adapt the ResourceSpace 11 S3 originals path on production-like
    staging (community `s3_storage` plugin adapted for RS 11 or equivalent
    `s3fs` route, without modifying core or official plugins) and keep
-   previews/renditions on the local DO block volume.
+   previews/renditions on the local DO block volume. A Committed plugin patch
+   and local MinIO staging-prep harness live in [`staging/`](staging/README.md)
+   (RS 11 hooks/`ps_query`, path-style MinIO config, plugin-local pure-PHP
+   SigV4 client; source commit recorded); real Wasabi staging validation rows
+   remain PENDING.
 3. Run the full [`STORAGE_GATE.md`](STORAGE_GATE.md) gate: validator app-key
    write mode and worker read-only mode (`--read-only`, incl. PUT/DELETE 403
    probes), upload JPG/HEIC/RAW/MP4 with Wasabi originals + local previews,

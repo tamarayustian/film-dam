@@ -11,6 +11,15 @@ When ``scramble_key`` is empty the unscrambled ResourceSpace names
 the local filestore (read-only). Originals are read from the local filestore
 or from an S3-compatible bucket when configured. The worker never writes to
 either location.
+
+S3 originals use the ResourceSpace community ``s3_storage`` plugin key layout:
+the object key is the path relative to ``$storagedir`` (filestore), e.g.
+``6_cce.../6_<hash>.jpg`` (or ``6/0/4_<hash>/406_<hash>.jpg`` with evenspread),
+optionally prepended with ``HMCC_S3_PREFIX`` (default empty, matching the
+plugin which stores objects at the filestore-relative path with no
+``original/`` prefix). ``HMCC_S3_REGION`` (default ``us-east-1``) and
+``HMCC_S3_ADDRESSING_STYLE`` (``path`` default, or ``virtual``/``auto``) are
+passed to the boto3 SigV4 client.
 """
 from __future__ import annotations
 
@@ -152,7 +161,9 @@ class S3Storage(LocalFilestoreStorage):
         scramble_key: str = "",
         evenspread: bool = True,
         metadata_provider: ResourceMetadataProvider | None = None,
-        prefix: str = "original/",
+        prefix: str = "",
+        region_name: str = "us-east-1",
+        addressing_style: str = "path",
         client: Any | None = None,
         endpoint_url: str | None = None,
         access_key: str = "",
@@ -165,16 +176,31 @@ class S3Storage(LocalFilestoreStorage):
             metadata_provider=metadata_provider,
         )
         self.bucket = bucket
-        self.prefix = prefix or ""
+        self.prefix = (prefix or "").strip("/")
+        if self.prefix:
+            self.prefix += "/"
+        self.region_name = (region_name or "").strip() or "us-east-1"
+        style = (addressing_style or "").strip().lower() or "path"
+        if style not in ("path", "virtual", "auto"):
+            raise ValueError(
+                "addressing_style must be one of path, virtual, auto "
+                f"(got {addressing_style!r})"
+            )
+        self.addressing_style = style
         if client is None:
             import boto3
+            from botocore.config import Config as BotoConfig
 
             client = boto3.client(
                 "s3",
                 endpoint_url=endpoint_url,
                 aws_access_key_id=access_key,
                 aws_secret_access_key=secret_key,
-                region_name="us-east-1",
+                region_name=self.region_name,
+                config=BotoConfig(
+                    signature_version="s3v4",
+                    s3={"addressing_style": self.addressing_style},
+                ),
             )
         self._client = client
 
@@ -184,7 +210,10 @@ class S3Storage(LocalFilestoreStorage):
             return str(meta["s3_key"])
         ext = str(meta.get("file_extension") or "bin").strip().lstrip(".").lower()
         name = self._original_name(resource_id, ext)
-        return f"{self.prefix}{name}"
+        folder = "/".join(
+            folder_parts(resource_id, self.scramble_key, self.evenspread)
+        )
+        return f"{self.prefix}{folder}/{name}"
 
     def open_original(self, resource_id: int) -> BinaryIO:
         key = self._original_key(resource_id)

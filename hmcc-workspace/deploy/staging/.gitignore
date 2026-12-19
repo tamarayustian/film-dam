@@ -1,0 +1,4 @@
+# Local staging secrets and generated/adapted third-party plugin files.
+# The community s3_storage plugin + bundled AWS PHP SDK are NOT committed.
+.env
+generated/

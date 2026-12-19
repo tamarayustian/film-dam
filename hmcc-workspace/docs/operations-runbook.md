@@ -190,8 +190,15 @@ list with defaults and comments is in `deploy/.env.example`:
 
 - Database/filestore/S3: `HMCC_DB_*`, `HMCC_FILESTORE_PATH`,
   `HMCC_FILESTORE_SCRAMBLE_KEY`, `HMCC_FILESTORE_EVENSPREAD`, `HMCC_S3_ENDPOINT`,
-  `HMCC_S3_BUCKET`, `HMCC_S3_ACCESS_KEY`, `HMCC_S3_SECRET_KEY`,
-  `HMCC_S3_PREFIX`, `HMCC_MAX_ORIGINAL_BYTES` (0 = unlimited).
+  `HMCC_S3_REGION` (default `us-east-1`), `HMCC_S3_ADDRESSING_STYLE` (`path`
+  default; `path`/`virtual`/`auto`), `HMCC_S3_BUCKET`,
+  `HMCC_S3_ACCESS_KEY`, `HMCC_S3_SECRET_KEY`, `HMCC_S3_PREFIX` (default empty;
+  matches the community `s3_storage` plugin's filestore-relative scrambled
+  folder + original filename key; set only if the bucket layout uses a prefix),
+  `HMCC_MAX_ORIGINAL_BYTES` (0 = unlimited). The worker's `S3Storage` includes
+  the scrambled folder path in `_original_key()` and passes region/addressing
+  style to the boto3 SigV4 client; local MinIO dry-run coverage is in
+  `deploy/staging/README.md` (real Wasabi staging remains PENDING).
 - Worker loop/queue: `HMCC_WORKER_ID`, `HMCC_WORKER_POLL_SECONDS` (2),
   `HMCC_RETRY_BACKOFF_SECONDS` (`60,300,1800`), `HMCC_JOB_STALE_SECONDS`
   (1800; running jobs older than this are reclaimed/failed), `HMCC_JOB_TIMEOUT_S`

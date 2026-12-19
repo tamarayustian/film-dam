@@ -8,6 +8,10 @@ Duplicate grouping / local CLIP environment variables (defaults in parens):
 * ``HMCC_DUP_MAX_GROUP_SIZE`` (8) — conservative cap/split for large groups.
 * ``HMCC_DUP_HASH_CORROBORATE`` (false) — optional dHash confirmation.
 * ``HMCC_DUP_HASH_MAX_DISTANCE`` (10) — dHash Hamming distance when enabled.
+* ``HMCC_S3_REGION`` (us-east-1) — S3 signing region (e.g. ap-southeast-1 Wasabi).
+* ``HMCC_S3_ADDRESSING_STYLE`` (path) — ``path``, ``virtual`` or ``auto``.
+* ``HMCC_S3_PREFIX`` (empty) — bucket key prefix prepended to the filestore-relative
+  ResourceSpace original path (the community ``s3_storage`` plugin uses no prefix).
 * ``HMCC_CLIP_URL`` (http://clip:8000) — local CLIP service ``/vector`` URL.
 * ``HMCC_CLIP_TIMEOUT_S`` (30) — local CLIP request timeout.
 * ``HMCC_CLIP_ALLOWED_HOSTS`` (empty) — optional comma-separated private hostnames.
@@ -45,6 +49,20 @@ def _bool(value: str | None, default: bool) -> bool:
     return value.strip().lower() in ("1", "true", "yes", "on")
 
 
+S3_ADDRESSING_STYLES = ("path", "virtual", "auto")
+
+
+def _addressing_style(value: str | None, default: str = "path") -> str:
+    style = (value or "").strip().lower() or default
+    if style not in S3_ADDRESSING_STYLES:
+        raise ValueError(
+            "HMCC_S3_ADDRESSING_STYLE must be one of "
+            + ", ".join(S3_ADDRESSING_STYLES)
+            + f" (got {value!r})"
+        )
+    return style
+
+
 def _int_tuple(value: str | None, default: tuple[int, ...]) -> tuple[int, ...]:
     if not value:
         return default
@@ -74,7 +92,9 @@ class Config:
     s3_bucket: str = ""
     s3_access_key: str = ""
     s3_secret_key: str = ""
-    s3_prefix: str = "original/"
+    s3_prefix: str = ""
+    s3_region: str = "us-east-1"
+    s3_addressing_style: str = "path"
 
     # Local Ollama action suggestion client (local/private endpoints only)
     ollama_url: str = "http://ollama:11434"
@@ -173,7 +193,11 @@ class Config:
             s3_bucket=get("HMCC_S3_BUCKET", ""),
             s3_access_key=get("HMCC_S3_ACCESS_KEY", ""),
             s3_secret_key=get("HMCC_S3_SECRET_KEY", ""),
-            s3_prefix=get("HMCC_S3_PREFIX", "original/"),
+            s3_prefix=get("HMCC_S3_PREFIX", ""),
+            s3_region=str(get("HMCC_S3_REGION", "us-east-1")).strip() or "us-east-1",
+            s3_addressing_style=_addressing_style(
+                get("HMCC_S3_ADDRESSING_STYLE"), "path"
+            ),
             ollama_url=get("HMCC_OLLAMA_URL", "http://ollama:11434"),
             action_model=get("HMCC_ACTION_MODEL", ""),
             action_prompt_version=get("HMCC_ACTION_PROMPT_VERSION", "v1"),

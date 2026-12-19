@@ -19,6 +19,15 @@ they do **not** satisfy the production gate.
 - Validator: [`deploy/scripts/validate_object_storage.php`](scripts/validate_object_storage.php)
 - Related: [`deploy/README.md`](README.md), [`docs/operations-runbook.md`](../docs/operations-runbook.md), [`scripts/backup.sh`](../scripts/backup.sh), [`scripts/restore_smoke.sh`](../scripts/restore_smoke.sh), [`scripts/hmcc_cron.php`](../scripts/hmcc_cron.php)
 
+> **Local MinIO staging-prep harness (2026-12-20):** [`deploy/staging/`](staging/README.md)
+> (Compose project `hmcc-staging`, MinIO on loopback, ResourceSpace 11,
+> `hmcc-worker`, adapted community `s3_storage` plugin patch) dry-runs Steps
+> A/B/C/D/E-like/F locally and records its own local smoke evidence only. It
+> uses synthetic local fixtures and local MinIO, not real Wasabi, DigitalOcean
+> Block Storage, Backblaze B2 or Cloudflare, and does not prove the
+> two-droplet Step E topology. **It is not staging gate evidence: every real
+> staging evidence row below remains PENDING.**
+
 > **Hard rule:** Do not migrate the ~11 TB library, and do not call the storage gate
 > passed, until every required row below has real staging evidence and sign-off.
 > If the ResourceSpace 11 + S3 originals integration cannot be made reliable on
