@@ -591,6 +591,41 @@ function test_reviewdecision()
             400,
             'precondition_required'
         );
+        $workflowPreconditionCases = array(
+            array('label' => 'decide null precondition', 'action' => 'decide', 'options' => array('expected_updated_at' => null), 'code' => 'precondition_required'),
+            array('label' => 'decide whitespace precondition', 'action' => 'decide', 'options' => array('expected_updated_at' => '   '), 'code' => 'precondition_required'),
+            array('label' => 'decide boolean false expected_updated_at', 'action' => 'decide', 'options' => array('expected_updated_at' => false), 'code' => 'invalid_precondition'),
+            array('label' => 'decide boolean true expected_updated_at', 'action' => 'decide', 'options' => array('expected_updated_at' => true), 'code' => 'invalid_precondition'),
+            array('label' => 'decide zero expected_updated_at', 'action' => 'decide', 'options' => array('expected_updated_at' => 0), 'code' => 'invalid_precondition'),
+            array('label' => 'decide array expected_updated_at', 'action' => 'decide', 'options' => array('expected_updated_at' => array()), 'code' => 'invalid_precondition'),
+            array('label' => 'decide boolean expected_review_state', 'action' => 'decide', 'options' => array('expected_review_state' => false), 'code' => 'invalid_precondition'),
+            array('label' => 'decide invalid expected_review_state', 'action' => 'decide', 'options' => array('expected_review_state' => 'bogus'), 'code' => 'invalid_precondition'),
+            array('label' => 'decide malformed expected_deferred string', 'action' => 'decide', 'options' => array('expected_deferred' => 'maybe'), 'code' => 'invalid_precondition'),
+            array('label' => 'decide malformed expected_deferred int', 'action' => 'decide', 'options' => array('expected_deferred' => 2), 'code' => 'invalid_precondition'),
+            array('label' => 'decide array expected_deferred', 'action' => 'decide', 'options' => array('expected_deferred' => array()), 'code' => 'invalid_precondition'),
+            array('label' => 'defer boolean false expected_updated_at', 'action' => 'defer', 'options' => array('expected_updated_at' => false), 'code' => 'invalid_precondition'),
+            array('label' => 'defer zero expected_updated_at', 'action' => 'defer', 'options' => array('expected_updated_at' => 0), 'code' => 'invalid_precondition'),
+            array('label' => 'defer null precondition', 'action' => 'defer', 'options' => array('expected_updated_at' => null), 'code' => 'precondition_required'),
+            array('label' => 'defer whitespace precondition', 'action' => 'defer', 'options' => array('expected_updated_at' => '   '), 'code' => 'precondition_required'),
+            array('label' => 'defer boolean expected_review_state', 'action' => 'defer', 'options' => array('expected_review_state' => false), 'code' => 'invalid_precondition'),
+            array('label' => 'defer malformed expected_deferred string', 'action' => 'defer', 'options' => array('expected_deferred' => 'maybe'), 'code' => 'invalid_precondition'),
+            array('label' => 'defer malformed expected_deferred int', 'action' => 'defer', 'options' => array('expected_deferred' => 3), 'code' => 'invalid_precondition'),
+            array('label' => 'defer array expected_deferred', 'action' => 'defer', 'options' => array('expected_deferred' => array()), 'code' => 'invalid_precondition'),
+        );
+        foreach ($workflowPreconditionCases as $case) {
+            hmcc_review_test_expect_error(
+                static function () use ($case, $a1Res, $reviewerUser): void {
+                    if ($case['action'] === 'decide') {
+                        \Hmcc\Review\ReviewService::decide($a1Res, 'keep', $reviewerUser, null, null, $case['options']);
+                    } else {
+                        \Hmcc\Review\ReviewService::defer($a1Res, true, $reviewerUser, $case['options']);
+                    }
+                },
+                $case['label'],
+                400,
+                $case['code']
+            );
+        }
         test_assert(
             (string) ps_value('SELECT review_state AS `value` FROM hmcc_item WHERE id = ?', array('i', $a1Id), '') === 'pending'
                 && (int) ps_value("SELECT COUNT(*) AS `value` FROM hmcc_audit WHERE object_type = 'item' AND object_id = ? AND action IN ('item.decide','item.defer')", array('i', $a1Id), 0) === 0,
@@ -1112,6 +1147,12 @@ function test_reviewdecision()
             'API invalid decision should return 400 validation envelope, got ' . var_export($apiInvalidDecision, true)
         );
 
+        $a1BeforeMalformed = ps_query('SELECT review_state, deferred, updated_at, decided_by, decided_at, decision_note FROM hmcc_item WHERE id = ?', array('i', $a1Id))[0] ?? array();
+        $a1AuditBeforeMalformed = (int) ps_value(
+            "SELECT COUNT(*) AS `value` FROM hmcc_audit WHERE object_type = 'item' AND object_id = ? AND action IN ('item.decide','item.defer')",
+            array('i', $a1Id),
+            0
+        );
         $apiDecideNoPre = \Hmcc\Api::handle('review.items.decide', array(
             'csrf_token' => $csrf,
             'resource_id' => $a1Res,
@@ -1131,6 +1172,44 @@ function test_reviewdecision()
                 && ($apiDeferNoPre['error']['code'] ?? '') === 'precondition_required',
             'API missing precondition should return 400 precondition_required, got decide='
                 . var_export($apiDecideNoPre, true) . ' defer=' . var_export($apiDeferNoPre, true)
+        );
+
+        $apiPreconditionCases = array(
+            array('label' => 'API decide expected_updated_at false', 'action' => 'review.items.decide', 'fields' => array('resource_id' => $a1Res, 'decision' => 'keep', 'expected_updated_at' => false), 'code' => 'invalid_precondition'),
+            array('label' => 'API decide expected_updated_at 0', 'action' => 'review.items.decide', 'fields' => array('resource_id' => $a1Res, 'decision' => 'keep', 'expected_updated_at' => 0), 'code' => 'invalid_precondition'),
+            array('label' => 'API decide expected_updated_at empty array', 'action' => 'review.items.decide', 'fields' => array('resource_id' => $a1Res, 'decision' => 'keep', 'expected_updated_at' => array()), 'code' => 'invalid_precondition'),
+            array('label' => 'API decide expected_review_state false', 'action' => 'review.items.decide', 'fields' => array('resource_id' => $a1Res, 'decision' => 'keep', 'expected_review_state' => false), 'code' => 'invalid_precondition'),
+            array('label' => 'API decide expected_deferred malformed', 'action' => 'review.items.decide', 'fields' => array('resource_id' => $a1Res, 'decision' => 'keep', 'expected_deferred' => 'maybe'), 'code' => 'invalid_precondition'),
+            array('label' => 'API decide whitespace expected_updated_at', 'action' => 'review.items.decide', 'fields' => array('resource_id' => $a1Res, 'decision' => 'keep', 'expected_updated_at' => '   '), 'code' => 'precondition_required'),
+            array('label' => 'API defer expected_updated_at false', 'action' => 'review.items.defer', 'fields' => array('resource_id' => $a1Res, 'deferred' => true, 'expected_updated_at' => false), 'code' => 'invalid_precondition'),
+            array('label' => 'API defer expected_updated_at 0', 'action' => 'review.items.defer', 'fields' => array('resource_id' => $a1Res, 'deferred' => true, 'expected_updated_at' => 0), 'code' => 'invalid_precondition'),
+            array('label' => 'API defer expected_review_state malformed', 'action' => 'review.items.defer', 'fields' => array('resource_id' => $a1Res, 'deferred' => true, 'expected_review_state' => 'bogus'), 'code' => 'invalid_precondition'),
+            array('label' => 'API defer expected_deferred empty array', 'action' => 'review.items.defer', 'fields' => array('resource_id' => $a1Res, 'deferred' => true, 'expected_deferred' => array()), 'code' => 'invalid_precondition'),
+            array('label' => 'API defer whitespace expected_updated_at', 'action' => 'review.items.defer', 'fields' => array('resource_id' => $a1Res, 'deferred' => true, 'expected_updated_at' => '   '), 'code' => 'precondition_required'),
+        );
+        foreach ($apiPreconditionCases as $case) {
+            $apiBadPre = \Hmcc\Api::handle($case['action'], array_merge(
+                array('csrf_token' => $csrf),
+                $case['fields']
+            ));
+            test_assert(
+                ($apiBadPre['ok'] ?? null) === false
+                    && ($apiBadPre['status'] ?? null) === 400
+                    && ($apiBadPre['error']['code'] ?? '') === $case['code'],
+                $case['label'] . ' should return 400 ' . $case['code'] . ', got ' . var_export($apiBadPre, true)
+            );
+        }
+        $a1AfterMalformed = ps_query('SELECT review_state, deferred, updated_at, decided_by, decided_at, decision_note FROM hmcc_item WHERE id = ?', array('i', $a1Id))[0] ?? array();
+        $a1AuditAfterMalformed = (int) ps_value(
+            "SELECT COUNT(*) AS `value` FROM hmcc_audit WHERE object_type = 'item' AND object_id = ? AND action IN ('item.decide','item.defer')",
+            array('i', $a1Id),
+            0
+        );
+        test_assert(
+            $a1AfterMalformed === $a1BeforeMalformed && $a1AuditAfterMalformed === $a1AuditBeforeMalformed,
+            'missing/malformed API preconditions must not mutate A1 or add audit rows, before=' . var_export($a1BeforeMalformed, true)
+                . ' after=' . var_export($a1AfterMalformed, true)
+                . ' audits=' . $a1AuditBeforeMalformed . '/' . $a1AuditAfterMalformed
         );
 
         // Nested `input` payload is accepted for decisions.

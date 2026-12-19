@@ -392,7 +392,6 @@ class ReviewService
             $eventStatus = (string) ($event['status'] ?? '');
             $batchStatus = (string) ($batch['status'] ?? '');
             self::assertReviewStateOpen($eventStatus, $batchStatus, $isLead);
-            self::requirePrecondition($options);
             self::assertExpectedPreconditions($options, $item);
 
             $before = self::auditItemState($item);
@@ -484,7 +483,6 @@ class ReviewService
             $eventStatus = (string) ($event['status'] ?? '');
             $batchStatus = (string) ($batch['status'] ?? '');
             self::assertReviewStateOpen($eventStatus, $batchStatus, $isLead);
-            self::requirePrecondition($options);
             self::assertExpectedPreconditions($options, $item);
 
             $before = self::auditItemState($item);
@@ -843,68 +841,79 @@ class ReviewService
     }
 
     /**
-     * Require at least one optimistic precondition so a stale decision can
-     * never silently overwrite a newer decision (R7 lost-update protection).
+     * Validate required optimistic preconditions and compare them with the
+     * locked item. At least one valid non-empty value must be present so a
+     * stale decision can never silently overwrite a newer decision (R7).
      */
-    private static function requirePrecondition(array $options): void
-    {
-        foreach (array('expected_updated_at', 'expected_review_state', 'expected_deferred') as $key) {
-            if (!array_key_exists($key, $options) || $options[$key] === null) {
-                continue;
-            }
-            if (is_string($options[$key]) && trim($options[$key]) === '') {
-                continue;
-            }
-            return;
-        }
-        Api::error(
-            'precondition_required',
-            'An expected item version (updated_at) or state is required; reload the item and retry',
-            400
-        );
-    }
-
     private static function assertExpectedPreconditions(array $options, array $item): void
     {
-        if (array_key_exists('expected_updated_at', $options)) {
+        $provided = 0;
+
+        if (array_key_exists('expected_updated_at', $options) && $options['expected_updated_at'] !== null) {
             $expected = $options['expected_updated_at'];
-            if ($expected !== null && $expected !== '') {
-                if (!is_scalar($expected)) {
-                    Api::error('invalid_precondition', 'expected_updated_at must be a timestamp string', 400);
-                }
-                $expectedString = trim((string) $expected);
-                if ($expectedString !== '' && (string) ($item['updated_at'] ?? '') !== $expectedString) {
+            if (!is_string($expected)) {
+                Api::error('invalid_precondition', 'expected_updated_at must be a non-empty timestamp string', 400);
+            }
+            $expectedString = trim($expected);
+            if ($expectedString !== '') {
+                $provided++;
+                if ((string) ($item['updated_at'] ?? '') !== $expectedString) {
                     Api::error('conflict', 'Item has changed since it was loaded; refresh and try again', 409);
                 }
             }
         }
-        if (array_key_exists('expected_review_state', $options)) {
+
+        if (array_key_exists('expected_review_state', $options) && $options['expected_review_state'] !== null) {
             $expected = $options['expected_review_state'];
-            if ($expected !== null && $expected !== '') {
-                if (!is_scalar($expected)) {
-                    Api::error('invalid_precondition', 'expected_review_state must be keep, reject or pending', 400);
-                }
-                $expectedString = strtolower(trim((string) $expected));
+            if (!is_string($expected)) {
+                Api::error('invalid_precondition', 'expected_review_state must be keep, reject or pending', 400);
+            }
+            $expectedString = strtolower(trim($expected));
+            if ($expectedString !== '') {
                 if (!in_array($expectedString, self::DECISIONS, true)) {
                     Api::error('invalid_precondition', 'expected_review_state must be keep, reject or pending', 400);
                 }
+                $provided++;
                 if ((string) ($item['review_state'] ?? '') !== $expectedString) {
                     Api::error('conflict', 'Item decision has changed since it was loaded; refresh and try again', 409);
                 }
             }
         }
-        if (array_key_exists('expected_deferred', $options)) {
+
+        if (array_key_exists('expected_deferred', $options) && $options['expected_deferred'] !== null) {
             $expected = $options['expected_deferred'];
-            if ($expected !== null && $expected !== '') {
+            $expectedBool = null;
+            $ignore = false;
+            if (is_bool($expected)) {
+                $expectedBool = $expected;
+            } elseif (is_string($expected)) {
+                $trimmed = trim($expected);
+                if ($trimmed === '') {
+                    $ignore = true;
+                } else {
+                    $expectedBool = self::parseBool($trimmed);
+                }
+            } elseif (is_int($expected) || is_float($expected)) {
                 $expectedBool = self::parseBool($expected);
+            }
+            if (!$ignore) {
                 if ($expectedBool === null) {
                     Api::error('invalid_precondition', 'expected_deferred must be a boolean', 400);
                 }
+                $provided++;
                 $currentDeferred = (int) ($item['deferred'] ?? 0) === 1;
                 if ($currentDeferred !== $expectedBool) {
                     Api::error('conflict', 'Item deferred state has changed since it was loaded; refresh and try again', 409);
                 }
             }
+        }
+
+        if ($provided === 0) {
+            Api::error(
+                'precondition_required',
+                'An expected item version (updated_at) or state is required; reload the item and retry',
+                400
+            );
         }
     }
 
